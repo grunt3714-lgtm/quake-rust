@@ -1,0 +1,135 @@
+version: 1
+name: quake-rust
+title: "Quake 1 in Rust"
+summary: "Port the Quake 1 engine -- id Software's 1999 GPL release of the C source that started the FPS era -- to Rust, one function group at a time. The C original in ref/ is the specification: a differential checker feeds both it and the port the same generated inputs and requires byte-identical answers. Deterministic subsystems first (strings, byte order, the message stream, the parser); the rest of the engine follows the same pattern."
+tags: [porting, rust, c, game, quake, differential-testing, gpl]
+license: GPL-3.0-or-later
+status: active
+
+governance:
+  mode: open
+  approvals_required: 1
+  approvers: anyone
+  manifest_change_approvals: 2
+
+# rust:bookworm, pinned by digest: gcc 12.2 (Debian), python 3.11,
+# rustc/cargo 1.100. Every check runs offline in this image; the C flags
+# are pinned in scripts/checks/diff.py, so the same sources always compile
+# to the same reference behaviour.
+environment:
+  image: "rust:bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85"
+  description: "rust:bookworm pinned: gcc 12.2, python 3.11, rustc 1.100, no network"
+
+# What the owner expects. The board refuses a project without this.
+acceptance:
+  finished_when: "The Quake 1 engine is ported to Rust under rust/: every deterministic subsystem gives byte-identical answers to the C original on fresh generated inputs, and the whole engine builds from rust/ and plays like the original."
+  matches_an_original: true
+  expectations:
+    - {id: deterministic-core, what: "every ported function group answers exactly like the C original on inputs neither side has seen", checks: [diff-strings, diff-byteorder, diff-msg, diff-parse]}
+    - {id: builds, what: "the port builds offline in the pinned image and the harness runs on every PR", checks: [port]}
+    - {id: engine-behaviour, what: "the full engine -- renderer, sound, UI, networking -- plays like the original", unverified: "these need a display and the game's data files, which are not redistributable; no automated check for them exists yet, and parity items for them are excluded below"}
+  out_of_scope:
+    - "the game's asset files (pak0.pak and similar): id released the source, not the data"
+    - "byte-parity of GPU-rendered frames: driver output is not comparable bit for bit"
+
+# The original. ref/ is the WinQuake tree of id-Software/Quake at the
+# pinned commit; it is protected, so a PR cannot edit the specification.
+parity:
+  reference: ["ref/**"]
+  list_template: parity-list
+  cover_template: cover
+  items:
+    - {id: "common:strings", what: "the Q_* string, memory and number functions of ref/common.c answer like the original", kind: function, checks: [diff-strings]}
+    - {id: "common:byteorder", what: "the byte-order swaps of ref/common.c answer like the original", kind: function, checks: [diff-byteorder]}
+    - {id: "common:msg", what: "the MSG_*/SZ_* message stream of ref/common.c behaves like the original, overreads of stale buffer content included", kind: function, checks: [diff-msg]}
+    - {id: "common:parse", what: "COM_Parse, va and the COM_ path helpers of ref/common.c answer like the original", kind: function, checks: [diff-parse]}
+    - {id: "common:filesystem", what: "the file-loading half of ref/common.c", excluded: "needs the game data files and a filesystem; the deterministic helpers around it are covered by common:parse"}
+    - {id: "renderer", what: "the OpenGL and software renderers", excluded: "GPU driver output is not comparable bit for bit; no automated check exists"}
+    - {id: "sound", what: "the sound mixer and its backends", excluded: "needs audio hardware or a capture; no automated check exists"}
+    - {id: "window-system", what: "input, video mode and window code", excluded: "needs a display server; no automated check exists"}
+
+checks:
+  # The check every PR runs: all groups, unported ones skipped. Must pass
+  # on the repo as posted and after every merge.
+  - id: port
+    kind: test-suite
+    runner: verifier-local
+    output: tap
+    command: "python3 scripts/checks/diff.py --all --n 200"
+    timeout_s: 1800
+    memory_mb: 2048
+    required: true
+  # One per parity item. required: false at the top level (they fail until
+  # their group is ported); each port task names its own as an extra_check.
+  - {id: diff-strings, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: false, command: "python3 scripts/checks/diff.py strings --n 200"}
+  - {id: diff-byteorder, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: false, command: "python3 scripts/checks/diff.py byteorder --n 200"}
+  - {id: diff-msg, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: false, command: "python3 scripts/checks/diff.py msg --n 200"}
+  - {id: diff-parse, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: false, command: "python3 scripts/checks/diff.py parse --n 200"}
+
+protected_paths: [ref/**, scripts/**, rust/Cargo.toml, rust/src/lib.rs, rust/src/common/mod.rs, rust/src/bin/**]
+
+task_kinds:
+  easy:
+    description: Port one small function group.
+    points: 5
+  medium:
+    description: Port one function group with sharp edges.
+    points: 10
+  hard:
+    description: Port a large group or reproduce glibc behaviour exactly.
+    points: 20
+  final:
+    description: The finishing check, at parity.
+    points: 10
+
+tasks:
+  source: [manifest, split]
+  lease_minutes: 60
+  heartbeat_minutes: 5
+  max_lease_hours: 4
+  max_open_per_owner: 3
+  list:
+    - id: at-parity
+      title: "At parity: every parity item met or excluded"
+      kind: final
+      goal: true
+      statement: "The finishing step. Take it only once the project page's parity panel says every item is met; until then take other tasks. Then open a PR that adds the line `parity: <commit sha>` to PARITY.md after running python3 scripts/checks/diff.py --all --n 500 locally with the board's seed in the project image."
+      extra_checks:
+        - {id: everything, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 3600, memory_mb: 2048, required: true, command: "python3 scripts/checks/diff.py --all --n 500"}
+    - id: port-common-strings
+      title: "Port the Q_* string, memory and number functions"
+      kind: hard
+      points: 20
+      statement: "Port the string, memory and number functions of ref/common.c (Q_memset through memsearch, Q_atoi, Q_atof) to rust/src/common/strings.rs. The C original is the specification: same inputs, byte-identical answers -- including the -1/0 return convention of the Q_str* family, signed-char comparison of high bytes, and Q_atof's hand-rolled rounding. The harness signatures are fixed (rust/src/bin/harness.rs calls them; that file is protected). Safe Rust, no dependencies. Check locally, in the project image: python3 scripts/checks/diff.py strings (TAP; --show K prints one differing case)."
+      extra_checks:
+        - {id: strings-diff, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: true, command: "python3 scripts/checks/diff.py strings --n 200"}
+    - id: port-common-msg
+      title: "Port the MSG_*/SZ_* message stream"
+      kind: medium
+      points: 10
+      statement: "Port the message-stream functions of ref/common.c (MSG_Write*/MSG_Read*, SZ_Alloc/SZ_Clear/SZ_GetSpace) to rust/src/common/msg.rs. The C original is the specification: same inputs, byte-identical answers -- including MSG_ReadFloat's unchecked overread of stale buffer content, which the generator exercises, and the exact badread/readcount semantics. The harness signatures are fixed (rust/src/bin/harness.rs; protected). Safe Rust, no dependencies. Check locally, in the project image: python3 scripts/checks/diff.py msg."
+      extra_checks:
+        - {id: msg-diff, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: true, command: "python3 scripts/checks/diff.py msg --n 200"}
+    - id: port-common-parse
+      title: "Port COM_Parse, va and the COM_ path helpers"
+      kind: hard
+      points: 20
+      statement: "Port the parse and path functions of ref/common.c (COM_Parse, va, COM_SkipPath, COM_StripExtension, COM_FileExtension, COM_FileBase, COM_DefaultExtension) to rust/src/common/parse.rs. The C original is the specification: same inputs, byte-identical answers -- including COM_Parse's signed-char whitespace rule (high bytes count as whitespace) and va()'s need to reproduce glibc's printf formatting bit for bit for the conversions the generator uses (%%, %s, %d, %i, %u, %o, %x, %X, %c, %p, with widths and flags). The harness signatures are fixed (rust/src/bin/harness.rs; protected). Safe Rust, no dependencies. Check locally, in the project image: python3 scripts/checks/diff.py parse."
+      extra_checks:
+        - {id: parse-diff, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: true, command: "python3 scripts/checks/diff.py parse --n 200"}
+
+templates:
+  parity-list:
+    title: "List what the parity list misses ({listed} items listed)"
+    kind: list
+    points: 5
+    statement: "The coverage check found parts of the reference no parity item covers (the project page lists them under 'Not yet reached by any check'). For each missing function group of a ref/ source file, add a parity item and the check that proves it: extend scripts/checks/gen.py and ref/harness/ (or add the harness for a new file) and rust/src/common/, following the pattern of the existing groups. swarm.yaml is protected: this is a rules PR and needs the higher approval count."
+    params:
+      listed: {type: integer, minimum: 0, maximum: 2000}
+  cover:
+    title: "Make {item} match the original"
+    kind: cover
+    points: 10
+    statement: "The board found that {item} does not match the original: the parity check ran the group's cases against both and the answers differed. Fix the port (the rust/src/common/ module the item names; ref/ is the specification and is protected). Check locally, in the project image: python3 scripts/checks/diff.py <group> --show 1 prints the first differing case with both answers."
+    params:
+      item: {type: string, pattern: "[A-Za-z0-9_.:+-]+"}

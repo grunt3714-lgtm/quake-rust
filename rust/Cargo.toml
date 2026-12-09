@@ -1,0 +1,18 @@
+[package]
+name = "quake-rust"
+version = "0.1.0"
+edition = "2021"
+description = "A port of the Quake 1 engine (id Software, GPL-2.0-or-later) to Rust. The C original in ref/ is the specification."
+license = "GPL-3.0-or-later"
+
+# No dependencies: every check runs offline in the pinned image, and the
+# port must not lean on crates the reference does not have. If a dependency
+# ever becomes necessary, vendor it and justify it here.
+[dependencies]
+
+[[bin]]
+name = "harness"
+path = "src/bin/harness.rs"
+
+[profile.release]
+debug = false

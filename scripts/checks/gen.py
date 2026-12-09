@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Case generation for the parity harnesses. Deterministic: the same seed
+always produces the same cases, byte for byte. Used by diff.py; the board
+picks the seed per lease, so cases can't be tuned to.
+
+Case file format (see ref/harness/common_harness.c):
+    <group> <op> <hexarg>...
+One line per case; all arguments are hex-encoded bytes.
+"""
+import random
+import struct
+import sys
+
+# printable ASCII plus tab, plus high bytes: the C original compares string
+# bytes as signed char, so high bytes behave differently from unsigned --
+# the port must reproduce that
+ALPHA = [c for c in range(0x20, 0x7f) if c not in b" \t"] + [0x09] + list(range(0x80, 0x100))
+
+
+def rnd_bytes(r: random.Random, lo: int, hi: int) -> bytes:
+    return bytes(r.randrange(256) for _ in range(r.randrange(lo, hi)))
+
+
+def rnd_text(r: random.Random, lo: int, hi: int) -> bytes:
+    return bytes(r.choice(ALPHA) for _ in range(r.randrange(lo, hi)))
+
+
+def nul_terminated(r: random.Random, lo: int, hi: int) -> bytes:
+    return rnd_text(r, lo, hi) + b"\x00"
+
+
+def hexs(*parts: bytes) -> str:
+    return b" ".join(p.hex().encode() for p in parts).decode()
+
+
+# ---------------------------------------------------------------- strings
+
+def gen_strings(r: random.Random, n: int):
+    lines = []
+    for _ in range(n):
+        op = r.choice([
+            "memset", "memcpy", "memcmp", "strcpy_len", "strncpy", "strlen",
+            "strrchr", "strcat", "strcmp", "strncmp", "strncasecmp",
+            "strcasecmp", "atoi", "atof", "memsearch",
+        ])
+        if op == "memset":
+            buf = rnd_bytes(r, 1, 200)
+            fill = r.randrange(256)
+            count = r.randrange(0, len(buf) * 2)
+            lines.append(f"strings memset {hexs(buf, bytes([fill]), struct.pack('<H', count))}")
+        elif op == "memcpy":
+            ln = r.randrange(1, 200)
+            dst = rnd_bytes(r, ln, ln + 1)
+            src = rnd_bytes(r, ln, ln + 1)[: len(dst)]
+            lines.append(f"strings memcpy {hexs(dst, src)}")
+        elif op == "memcmp":
+            ln = r.randrange(0, 100)
+            a = rnd_bytes(r, ln, ln + 1)
+            b = rnd_bytes(r, ln, ln + 1)
+            # count stays inside both buffers: past the argument there is no
+            # defined content for the port to see
+            count = r.randrange(0, min(len(a), len(b)) + 1)
+            lines.append(f"strings memcmp {hexs(a, b, struct.pack('<H', count))}")
+        elif op == "strcpy_len":
+            lines.append(f"strings strcpy_len {hexs(nul_terminated(r, 0, 60))}")
+        elif op == "strncpy":
+            src = nul_terminated(r, 0, 60)
+            # count never exceeds the decoded argument bytes: Q_strncpy reads
+            # exactly count bytes of src, and beyond the argument there is no
+            # defined content for the port to see
+            count = r.randrange(0, len(src) + 1)
+            lines.append(f"strings strncpy {hexs(src, struct.pack('<H', count))}")
+        elif op == "strlen":
+            s = rnd_text(r, 0, 60)
+            # sometimes embed a NUL early
+            if r.random() < 0.3 and s:
+                s = s[: r.randrange(len(s))] + b"\x00" + s
+            lines.append(f"strings strlen {hexs(s)}")
+        elif op == "strrchr":
+            s = rnd_text(r, 0, 60) + b"\x00"
+            c = bytes([r.choice(ALPHA)])
+            lines.append(f"strings strrchr {hexs(s, c)}")
+        elif op == "strcat":
+            a = nul_terminated(r, 0, 40)
+            b = nul_terminated(r, 0, 40)
+            lines.append(f"strings strcat {hexs(a, b)}")
+        elif op in ("strcmp", "strncasecmp", "strcasecmp", "strncmp"):
+            a = rnd_text(r, 0, 40)
+            if r.random() < 0.5:
+                # a case/byte variant of a, so comparisons are interesting
+                b = bytearray(a)
+                for _ in range(r.randrange(1, 4)):
+                    if b:
+                        i = r.randrange(len(b))
+                        b[i] = r.choice(ALPHA)
+                b = bytes(b)
+            else:
+                b = rnd_text(r, 0, 40)
+            if op == "strncmp":
+                count = r.randrange(0, 50)
+                lines.append(f"strings strncmp {hexs(a, b, struct.pack('<H', count))}")
+            else:
+                lines.append(f"strings {op} {hexs(a, b)}")
+        elif op == "atoi":
+            style = r.randrange(6)
+            if style == 0:
+                s = str(r.randrange(-2**31, 2**31)).encode()
+            elif style == 1:
+                s = ("0x%X" % r.randrange(2**32)).encode()
+            elif style == 2:
+                s = b"'" + bytes([r.randrange(32, 127)])
+            elif style == 3:
+                s = rnd_text(r, 0, 10) + str(r.randrange(1000)).encode()
+            elif style == 4:
+                s = b"-" + b"9" * r.randrange(1, 12)
+            else:
+                s = str(r.randrange(-10**9, 10**9)).encode() + rnd_text(r, 0, 3)
+            lines.append(f"strings atoi {hexs(s)}")
+        elif op == "atof":
+            style = r.randrange(5)
+            if style == 0:
+                s = ("%.6f" % (r.randrange(-10000, 10000) / r.randrange(1, 1000))).encode()
+            elif style == 1:
+                s = ("%de%d" % (r.randrange(-100, 100), r.randrange(-20, 20))).encode()
+            elif style == 2:
+                s = rnd_text(r, 0, 5) + b"3.25xyz"
+            elif style == 3:
+                s = b"-" + b"9" * r.randrange(1, 40)
+            else:
+                s = (".%d" % r.randrange(10**6)).encode()
+            lines.append(f"strings atof {hexs(s)}")
+        else:  # memsearch
+            data = rnd_bytes(r, 0, 200)
+            search = r.randrange(256)
+            lines.append(f"strings memsearch {hexs(data, bytes([search]))}")
+    return lines
+
+
+# -------------------------------------------------------------- byteorder
+
+def gen_byteorder(r: random.Random, n: int):
+    lines = []
+    for _ in range(n):
+        op = r.choice(["shortswap", "longswap", "floatswap"])
+        ln = {"shortswap": 2, "longswap": 4, "floatswap": 4}[op]
+        val = rnd_bytes(r, ln, ln + 1)
+        lines.append(f"byteorder {op} {val.hex()}")
+    return lines
+
+
+# --------------------------------------------------------------------- msg
+
+def gen_msg(r: random.Random, n: int):
+    lines = []
+    for _ in range(n):
+        script = []
+        writes = r.randrange(1, 9)
+        for _ in range(writes):
+            w = r.choice(["wchar", "wbyte", "wshort", "wlong", "wfloat",
+                          "wcoord", "wangle", "wstring"])
+            if w == "wchar":
+                script += [w, "%02x" % r.randrange(256)]
+            elif w == "wbyte":
+                script += [w, "%02x" % r.randrange(256)]
+            elif w == "wshort":
+                script += [w, "%04x" % r.randrange(2**16)]
+            elif w == "wlong":
+                script += [w, "%08x" % r.randrange(2**32)]
+            elif w in ("wfloat", "wcoord", "wangle"):
+                script += [w, "%08x" % r.randrange(2**32)]
+            else:
+                script += [w, nul_terminated(r, 0, 30).hex()]
+        reads = r.randrange(1, 9)
+        for _ in range(reads):
+            script.append(r.choice(["rchar", "rbyte", "rshort", "rlong",
+                                    "rfloat", "rstring", "rcoord", "rangle"]))
+        lines.append("msg run " + " ".join(script))
+    return lines
+
+
+# ------------------------------------------------------------------- parse
+
+PARSE_CHARS = list(b"{}()'\":/ \\a.b0Z\t") + [0x0A]
+
+
+def gen_parse(r: random.Random, n: int):
+    lines = []
+    for _ in range(n):
+        op = r.choice(["com_parse", "va", "skippath", "stripext", "fileext",
+                       "filebase", "defext"])
+        if op == "com_parse":
+            ln = r.randrange(0, 200)
+            text = bytes(r.choice(PARSE_CHARS) for _ in range(ln))
+            # keep tokens under the 1024 com_token buffer
+            lines.append(f"parse com_parse {text.hex()}")
+        elif op == "va":
+            nconv = r.randrange(0, 5)
+            fmt = bytearray()
+            args = []
+            for _ in range(nconv):
+                kind = r.choice(["s", "d", "u", "o", "x", "X", "c", "i", "p"])
+                width = r.choice(["", "2", "5", "8", "-6", "03"])
+                if kind == "s":
+                    args.append(nul_terminated(r, 0, 20))
+                elif kind == "c":
+                    args.append(bytes([r.randrange(32, 127)]))
+                else:
+                    args.append(struct.pack("<i", r.randrange(-2**31, 2**31)))
+                fmt += ("%" + width + kind).encode()
+                if r.random() < 0.5:
+                    fmt += rnd_text(r, 0, 6)
+            if r.random() < 0.3:
+                fmt += b"%%"
+            lines.append("parse va " + " ".join([fmt.hex()] + [a.hex() for a in args]))
+        elif op == "defext":
+            path = gen_path(r)
+            ext = r.choice([b".txt", b".md2", b".pak", b".0", b".", b".cfg", b""])
+            lines.append(f"parse defext {hexs(path, ext)}")
+        else:
+            lines.append(f"parse {op} {gen_path(r).hex()}")
+    return lines
+
+
+def gen_path(r: random.Random) -> bytes:
+    parts = []
+    for _ in range(r.randrange(1, 5)):
+        part = rnd_text(r, 1, 8)
+        # strip characters that would end the path early
+        part = part.replace(b"/", b"x").replace(b".", b"x")
+        parts.append(part)
+    p = b"/".join(parts)
+    if r.random() < 0.7:
+        p += b"." + rnd_text(r, 1, 4).replace(b"/", b"x").replace(b".", b"x")
+    return p + b"\x00"
+
+
+GENERATORS = {
+    "strings": gen_strings,
+    "byteorder": gen_byteorder,
+    "msg": gen_msg,
+    "parse": gen_parse,
+}
+
+
+def generate(domain: str, group: str, seed: int, n: int) -> list:
+    return GENERATORS[group](random.Random(seed), n)
+
+
+if __name__ == "__main__":
+    # debug: gen.py <group> <seed> <n>
+    group, seed, n = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+    for line in generate("common", group, seed, n):
+        print(line)
