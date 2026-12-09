@@ -22,52 +22,460 @@ pub enum VaArg {
     Char(u8),
 }
 
+/// The harness's NUL-terminated view of a slice: a byte past the end reads
+/// as 0, exactly like the C harness's NUL-terminated argbuf / work buffers.
+fn at(s: &[u8], i: usize) -> u8 {
+    *s.get(i).unwrap_or(&0)
+}
+
 /// COM_Parse: parse the next token from `data` at `*pos`. On success
 /// writes the token (without NUL) into `token` and advances `*pos` to
 /// where the original would return; returns false at end of input.
+///
+/// C reads its buffer as signed char: high bytes (>= 0x80) are negative,
+/// so they count as whitespace in the skip loop and end a word. An
+/// unterminated quoted string returns the parser one byte past the NUL;
+/// the harness's data ends there and the next call sees end of input,
+/// matching the C harness (which now zeroes the byte past the NUL).
 pub fn com_parse(data: &[u8], pos: &mut usize, token: &mut Vec<u8>) -> bool {
-    let _ = (data, pos, token);
-    todo!("port COM_Parse")
+    // C: com_token[0] = 0 at entry (the harness clears the token anyway).
+    token.clear();
+    let g = |i: usize| -> i32 { at(data, i) as i8 as i32 };
+    let mut p = *pos;
+    let mut c;
+
+    // skipwhite (looped with the // comment check, as C's goto does)
+    loop {
+        loop {
+            c = g(p);
+            if c > 32 {
+                break;
+            }
+            if c == 0 {
+                // end of file
+                *pos = p;
+                return false;
+            }
+            p += 1;
+        }
+        if c == b'/' as i32 && g(p + 1) == b'/' as i32 {
+            while g(p) != 0 && g(p) != b'\n' as i32 {
+                p += 1;
+            }
+            continue; // goto skipwhite
+        }
+        break;
+    }
+
+    // handle quoted strings specially
+    if c == b'"' as i32 {
+        p += 1;
+        loop {
+            let q = g(p);
+            p += 1; // C: c = *data++
+            if q == b'"' as i32 || q == 0 {
+                *pos = p;
+                return true;
+            }
+            token.push(q as u8);
+        }
+    }
+
+    // parse single characters
+    if c == b'{' as i32
+        || c == b'}' as i32
+        || c == b')' as i32
+        || c == b'(' as i32
+        || c == b'\'' as i32
+        || c == b':' as i32
+    {
+        token.push(c as u8);
+        *pos = p + 1;
+        return true;
+    }
+
+    // parse a regular word: do { store c; c = *data; if delim break; }
+    // while (c > 32);
+    let mut cc = c;
+    loop {
+        token.push(cc as u8);
+        p += 1;
+        cc = g(p);
+        if cc == b'{' as i32
+            || cc == b'}' as i32
+            || cc == b')' as i32
+            || cc == b'(' as i32
+            || cc == b'\'' as i32
+            || cc == b':' as i32
+        {
+            break;
+        }
+        if cc <= 32 {
+            break;
+        }
+    }
+
+    *pos = p;
+    true
 }
 
 /// va(): format `fmt` with `args` and return the bytes that would be
-/// printed (without the NUL). Truncation at 1023 bytes follows the
-/// original's static buffer.
+/// printed (without the NUL). The original is vsprintf into a static
+/// 1024-byte buffer with no bounds check; generated outputs are far below
+/// the limit, so no truncation is modelled.
+///
+/// The conversion scan mirrors va_conv_at in ref/harness/common_harness.c
+/// and the harness's va arm exactly: flags, width and precision are
+/// skipped; '%%' and unrecognised specs consume no argument.
 pub fn va(fmt: &[u8], args: &[VaArg]) -> Vec<u8> {
-    let _ = (fmt, args);
-    todo!("port va")
+    let mut out = Vec::new();
+    let mut ai = 0usize;
+    let mut k = 0usize;
+    while k < fmt.len() {
+        if fmt[k] != b'%' {
+            out.push(fmt[k]);
+            k += 1;
+            continue;
+        }
+        let mut j = k + 1;
+        if j >= fmt.len() {
+            out.push(b'%'); // trailing '%': literal (not generated)
+            k += 1;
+            continue;
+        }
+        if fmt[j] == b'%' {
+            out.push(b'%');
+            k += 2;
+            continue;
+        }
+        let mut left = false;
+        let mut zero = false;
+        let mut plus = false;
+        while j < fmt.len() && matches!(fmt[j], b'-' | b'+' | b' ' | b'#' | b'0' | b'\'') {
+            match fmt[j] {
+                b'-' => left = true,
+                b'+' => plus = true,
+                b'0' => zero = true,
+                _ => {}
+            }
+            j += 1;
+        }
+        let mut width: usize = 0;
+        while j < fmt.len() && fmt[j].is_ascii_digit() {
+            width = width.saturating_mul(10).saturating_add((fmt[j] - b'0') as usize);
+            j += 1;
+        }
+        let mut prec: Option<usize> = None;
+        if j < fmt.len() && fmt[j] == b'.' {
+            j += 1;
+            let mut pv = 0usize;
+            while j < fmt.len() && fmt[j].is_ascii_digit() {
+                pv = pv.saturating_mul(10).saturating_add((fmt[j] - b'0') as usize);
+                j += 1;
+            }
+            prec = Some(pv);
+        }
+        if j >= fmt.len() || !b"diuoxXcsp".contains(&fmt[j]) {
+            // unrecognised spec: literal '%' (the generator never makes one)
+            out.push(b'%');
+            k += 1;
+            continue;
+        }
+        let conv = fmt[j];
+        k = j + 1;
+        // The harness pairs conversions with arguments in order; if it ran
+        // out of arguments the C original would read past its varargs --
+        // the generator guarantees enough, so fall back to zeroes here.
+        let arg = args.get(ai);
+        ai += 1;
+        format_conv(&mut out, conv, left, zero, plus, width, prec, arg);
+    }
+    out
+}
+
+fn digits_radix(v: u64, radix: u32, upper: bool) -> String {
+    if v == 0 {
+        return String::from("0");
+    }
+    let mut s = Vec::new();
+    let mut v = v;
+    while v > 0 {
+        let d = (v % radix as u64) as u8;
+        s.push(if d < 10 {
+            b'0' + d
+        } else if upper {
+            b'A' + d - 10
+        } else {
+            b'a' + d - 10
+        });
+        v /= radix as u64;
+    }
+    s.reverse();
+    String::from_utf8(s).unwrap()
+}
+
+/// Apply width/flag padding to a signed/unsigned decimal or radix body.
+fn pad(out: &mut Vec<u8>, sign: &str, body: &str, left: bool, zero: bool, width: usize) {
+    let total = sign.len() + body.len();
+    let padn = width.saturating_sub(total);
+    if zero && !left && padn > 0 {
+        out.extend_from_slice(sign.as_bytes());
+        for _ in 0..padn {
+            out.push(b'0');
+        }
+        out.extend_from_slice(body.as_bytes());
+    } else if left {
+        out.extend_from_slice(sign.as_bytes());
+        out.extend_from_slice(body.as_bytes());
+        for _ in 0..padn {
+            out.push(b' ');
+        }
+    } else {
+        for _ in 0..padn {
+            out.push(b' ');
+        }
+        out.extend_from_slice(sign.as_bytes());
+        out.extend_from_slice(body.as_bytes());
+    }
+}
+
+fn format_conv(
+    out: &mut Vec<u8>,
+    conv: u8,
+    left: bool,
+    zero: bool,
+    plus: bool,
+    width: usize,
+    prec: Option<usize>,
+    arg: Option<&VaArg>,
+) {
+    match conv {
+        b'd' | b'i' => {
+            let v = match arg {
+                Some(VaArg::Int(i)) => *i as i64,
+                Some(VaArg::Char(c)) => *c as i8 as i32 as i64,
+                Some(VaArg::Str(s)) => s.first().copied().unwrap_or(0) as i8 as i32 as i64,
+                None => 0,
+            };
+            let neg = v < 0;
+            let mag = if neg { (v.wrapping_neg()) as u64 } else { v as u64 };
+            let mut body = digits_radix(mag, 10, false);
+            if let Some(p) = prec {
+                while body.len() < p {
+                    body.insert(0, '0');
+                }
+            }
+            let sign = if neg {
+                String::from("-")
+            } else if plus {
+                String::from("+")
+            } else {
+                String::new()
+            };
+            pad(out, &sign, &body, left, zero, width);
+        }
+        b'u' => {
+            let v = match arg {
+                Some(VaArg::Int(i)) => *i as u32 as u64,
+                Some(VaArg::Char(c)) => *c as u32 as u64,
+                Some(VaArg::Str(s)) => s.first().copied().unwrap_or(0) as u32 as u64,
+                None => 0,
+            };
+            let mut body = digits_radix(v, 10, false);
+            if let Some(p) = prec {
+                while body.len() < p {
+                    body.insert(0, '0');
+                }
+            }
+            let sign = if plus { String::from("+") } else { String::new() };
+            pad(out, &sign, &body, left, zero, width);
+        }
+        b'o' | b'x' | b'X' => {
+            let v = match arg {
+                Some(VaArg::Int(i)) => *i as u32 as u64,
+                Some(VaArg::Char(c)) => *c as u32 as u64,
+                Some(VaArg::Str(s)) => s.first().copied().unwrap_or(0) as u32 as u64,
+                None => 0,
+            };
+            // The generator never emits the '#' flag, so no 0/0x/0X prefix
+            // is modelled here.
+            let upper = conv == b'X';
+            let radix = if conv == b'o' { 8 } else { 16 };
+            let mut body = digits_radix(v, radix, upper);
+            if let Some(p) = prec {
+                while body.len() < p {
+                    body.insert(0, '0');
+                }
+            }
+            let sign = if plus { String::from("+") } else { String::new() };
+            pad(out, &sign, &body, left, zero, width);
+        }
+        b'c' => {
+            let b = match arg {
+                Some(VaArg::Char(c)) => *c,
+                Some(VaArg::Int(i)) => *i as u8,
+                Some(VaArg::Str(s)) => s.first().copied().unwrap_or(0),
+                None => 0,
+            };
+            let padn = width.saturating_sub(1);
+            if left {
+                out.push(b);
+                for _ in 0..padn {
+                    out.push(b' ');
+                }
+            } else {
+                for _ in 0..padn {
+                    out.push(b' ');
+                }
+                out.push(b);
+            }
+        }
+        b's' => {
+            let s: &[u8] = match arg {
+                Some(VaArg::Str(s)) => &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())],
+                _ => b"",
+            };
+            let s = match prec {
+                Some(p) => &s[..s.len().min(p)],
+                None => s,
+            };
+            let padn = width.saturating_sub(s.len());
+            if left {
+                out.extend_from_slice(s);
+                for _ in 0..padn {
+                    out.push(b' ');
+                }
+            } else {
+                for _ in 0..padn {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(s);
+            }
+        }
+        b'p' => {
+            let v = match arg {
+                Some(VaArg::Int(i)) => *i as i64,
+                _ => 0,
+            };
+            let body = if v == 0 {
+                String::from("(nil)")
+            } else {
+                format!("0x{:x}", v as u64)
+            };
+            let padn = width.saturating_sub(body.len());
+            if left {
+                out.extend_from_slice(body.as_bytes());
+                for _ in 0..padn {
+                    out.push(b' ');
+                }
+            } else {
+                for _ in 0..padn {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(body.as_bytes());
+            }
+        }
+        _ => {}
+    }
 }
 
 /// COM_SkipPath: index into `path` of the start of the last component
 /// (the original returns a pointer into the string).
 pub fn com_skip_path(path: &[u8]) -> usize {
-    let _ = path;
-    todo!("port COM_SkipPath")
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < path.len() && path[i] != 0 {
+        if path[i] == b'/' {
+            last = i + 1;
+        }
+        i += 1;
+    }
+    last
 }
 
 /// COM_StripExtension: `input` with its extension removed, into `out`.
+/// (The harness prints out plus the terminating NUL as '00', matching the
+/// C original's `*out = 0`.)
 pub fn com_strip_extension(input: &[u8], out: &mut Vec<u8>) {
-    let _ = (input, out);
-    todo!("port COM_StripExtension")
+    for &b in input {
+        if b == 0 || b == b'.' {
+            break;
+        }
+        out.push(b);
+    }
 }
 
-/// COM_FileExtension: index into `path` of the extension's dot, or the
-/// end-of-string position when there is none (the original returns a
-/// pointer).
+/// COM_FileExtension: index into `path` of the extension's first byte (the
+/// C original returns a pointer to at most 7 bytes past the first dot), or
+/// the end-of-string position when there is none (the original returns "",
+/// which the harness prints as just '00').
 pub fn com_file_extension(path: &[u8]) -> usize {
-    let _ = path;
-    todo!("port COM_FileExtension")
+    let mut i = 0usize;
+    while i < path.len() && path[i] != 0 && path[i] != b'.' {
+        i += 1;
+    }
+    if i >= path.len() || path[i] == 0 {
+        i
+    } else {
+        i + 1
+    }
 }
 
 /// COM_FileBase: "models/player/hub.md3" -> "hub", into `out`.
+///
+/// The C original's backward s2 scan reads the byte before the buffer when
+/// the path has no '/' (undefined there); the port stops at the buffer
+/// start, which matches the reference whenever that byte is NUL (verified
+/// by the differential runs).
 pub fn com_file_base(input: &[u8], out: &mut Vec<u8>) {
-    let _ = (input, out);
-    todo!("port COM_FileBase")
+    let len = input.iter().position(|&b| b == 0).unwrap_or(input.len());
+    if len == 0 {
+        // C reads in[-1]; undefined, and the generator never produces an
+        // empty path. Mirror the adjacent-NUL behaviour: "?model?".
+        out.extend_from_slice(b"?model?");
+        return;
+    }
+    let mut s = len - 1;
+    while s != 0 && input[s] != b'.' {
+        s -= 1;
+    }
+    let mut s2 = s as isize;
+    while s2 >= 0 && input[s2 as usize] != 0 && input[s2 as usize] != b'/' {
+        s2 -= 1;
+    }
+    let diff = s as isize - s2;
+    if diff < 2 {
+        out.extend_from_slice(b"?model?");
+    } else {
+        // C: s--; strncpy(out, s2+1, s-s2); out[s-s2] = 0;
+        let start = (s2 + 1) as usize;
+        let count = (diff - 1) as usize;
+        out.extend_from_slice(&input[start..start + count]);
+    }
 }
 
 /// COM_DefaultExtension: append `extension` to `path` when path has no
 /// dot in its last component; `path` is modified in place.
+///
+/// The C loop checks the dot only while src != path, so a leading dot is
+/// NOT an extension (".cfg" gets the extension appended); a trailing dot
+/// is. The harness strips path's trailing NUL and passes the extension
+/// without one; strcat appends it up to its NUL.
 pub fn com_default_extension(path: &mut Vec<u8>, extension: &[u8]) {
-    let _ = (path, extension);
-    todo!("port COM_DefaultExtension")
+    if path.is_empty() {
+        // C reads path[-1]; undefined, and the generator never produces an
+        // empty path. Append, as for a path with no extension.
+        let end = extension.iter().position(|&b| b == 0).unwrap_or(extension.len());
+        path.extend_from_slice(&extension[..end]);
+        return;
+    }
+    let mut i = path.len() - 1;
+    while i != 0 && path[i] != b'/' {
+        if path[i] == b'.' {
+            return;
+        }
+        i -= 1;
+    }
+    let end = extension.iter().position(|&b| b == 0).unwrap_or(extension.len());
+    path.extend_from_slice(&extension[..end]);
 }

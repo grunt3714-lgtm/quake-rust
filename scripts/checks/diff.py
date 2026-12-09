@@ -10,6 +10,13 @@ Prints TAP.
   diff.py <group> --seed N      where the board's seed comes from
   diff.py <group> --n K         cases per group (default 100)
   diff.py <group> --show K      print case K (1-based) when it differs
+  diff.py filesystem --reference-as-port
+                                the original run against itself: must pass
+
+The filesystem group needs id's shareware data: the board fetches it (see
+the `data:` pin in swarm.yaml) and sets SWARM_DATA to where it was unpacked.
+diff.py finds ID1/PAK0.PAK under it and checks its sha256, so a different
+file is refused rather than compared.
 
 Everything it needs (gcc, cargo, python3) is in the pinned environment
 image. Build artefacts go to build/ and are keyed by content, so reruns
@@ -18,6 +25,7 @@ are cheap.
 import argparse
 import hashlib
 import os
+import struct
 import subprocess
 import sys
 
@@ -25,10 +33,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "scripts", "checks"))
 import gen  # noqa: E402
 
-GROUPS = ["strings", "byteorder", "msg", "parse"]
+GROUPS = ["strings", "byteorder", "msg", "parse", "filesystem"]
 DOMAIN_FILES = ["ref/common.c", "ref/crc.c"]
 HARNESS_FILES = ["ref/harness/common_harness.c", "ref/harness/stubs.c"]
 CC_FLAGS = ["-O2", "-w", "-ffp-contract=off", "-I", "ref", "-I", "ref/harness"]
+
+# id Software's shareware pak0.pak (from quake106 shareware, ID1/PAK0.PAK)
+PAK0_SHA256 = "35a9c55e5e5a284a159ad2a62e0e8def23d829561fe2f54eb402dbc0a9a946af"
 
 
 def build_ref(build_dir: str) -> str:
@@ -56,7 +67,11 @@ def build_port(build_dir: str) -> str:
 
 
 def ported(group: str) -> bool:
-    with open(os.path.join(ROOT, "rust", "src", "common", group + ".rs")) as f:
+    # a group with no port file at all is not ported either
+    path = os.path.join(ROOT, "rust", "src", "common", group + ".rs")
+    if not os.path.exists(path):
+        return False
+    with open(path) as f:
         return "todo!" not in f.read()
 
 
@@ -68,25 +83,107 @@ def run(binary: str, cases: str) -> bytes:
     return p.stdout
 
 
-def check_group(group: str, seed: int, n: int, show: int, require: bool, num: int) -> bool:
+# ------------------------------------------------------------ filesystem
+
+def sha256_of(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def find_pak0():
+    """The shareware pak0.pak under $SWARM_DATA, whatever directories the
+    unpack made, if its sha256 is the pinned one; else None."""
+    data = os.environ.get("SWARM_DATA")
+    if not data:
+        return None
+    for dirpath, _dirs, files in os.walk(data):
+        for name in sorted(files):
+            if name.lower() == "pak0.pak":
+                p = os.path.join(dirpath, name)
+                if sha256_of(p) == PAK0_SHA256:
+                    return p
+    return None
+
+
+def pak_names(pak: str) -> list:
+    """The file names in the pak directory, in directory order (read from
+    the pak itself: the same list the original's loader builds)."""
+    with open(pak, "rb") as f:
+        magic, dirofs, dirlen = struct.unpack("<4sii", f.read(12))
+        if magic != b"PACK":
+            raise SystemExit(f"{pak} is not a pak file")
+        f.seek(dirofs)
+        directory = f.read(dirlen)
+    return [directory[i:i + 56].split(b"\0", 1)[0] for i in range(0, dirlen, 64)]
+
+
+def pak_dir(pak: str) -> str:
+    """A directory holding the pak as pak0.pak (the name the loader looks
+    for; the zip's own name is upper case), made as a symlink in build/."""
+    d = os.path.join(ROOT, "build", "quake-data", "id1")
+    os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, "pak0.pak")
+    if os.path.lexists(dst):
+        os.remove(dst)
+    os.symlink(os.path.abspath(pak), dst)
+    return d
+
+
+def hexarg(b: bytes) -> str:
+    return b.hex() or "-"
+
+
+def fs_cases(seed: int, n: int):
+    """filesystem cases: the pak's directory first, then every name in the
+    pak (the file list, and each file's bytes, whole), then n generated
+    cases of misses and near misses. Returns (cases, None) or (None, why)."""
+    pak = find_pak0()
+    if pak is None:
+        return None, (f"id's shareware pak0.pak (sha256 {PAK0_SHA256}) not found under "
+                      "$SWARM_DATA (the board fetches it; see the check's data pin)")
+    d = pak_dir(pak)
+    if len(d) >= 100:
+        return None, f"pak directory path too long for MAX_OSPATH: {d}"
+    names = pak_names(pak)
+    lines = [f"filesystem initdir {hexarg(d.encode())}"]
+    lines += [f"filesystem findfile {hexarg(name)}" for name in names]
+    lines += gen.generate("common", "filesystem", seed, n, pak_names=names)
+    return "\n".join(lines) + "\n", None
+
+
+# ------------------------------------------------------------ checks
+
+def check_group(group: str, seed: int, n: int, show: int, require: bool, num: int,
+                ref_as_port: bool = False) -> bool:
     """Returns True when the group passes (or is a skip that counts)."""
-    cases = "\n".join(gen.generate("common", group, seed, n)) + "\n"
-    if not ported(group):
+    if not ported(group) and not ref_as_port:
         if require:
-            print(f"not ok {num} - common:{group} # group not ported yet (todo! in rust/src/common/{group}.rs)")
+            print(f"not ok {num} - common:{group} # group not ported yet (todo! or no file in rust/src/common/{group}.rs)")
             return False
         print(f"ok {num} - common:{group} # SKIP not ported yet")
         return True
 
+    if group == "filesystem":
+        cases, why = fs_cases(seed, n)
+        if cases is None:
+            print(f"not ok {num} - common:{group} # {why}")
+            return False
+    else:
+        cases = "\n".join(gen.generate("common", group, seed, n)) + "\n"
+
     build_dir = os.path.join(ROOT, "build")
     os.makedirs(build_dir, exist_ok=True)
     ref = build_ref(build_dir)
-    port = build_port(build_dir)
+    port = ref if ref_as_port else build_port(build_dir)
+    mode = " (reference as port)" if ref_as_port else ""
 
     want = run(ref, cases)
     got = run(port, cases)
     if want == got:
-        print(f"ok {num} - common:{group} # {n} cases, seed {seed}, byte-identical")
+        print(f"ok {num} - common:{group} # {n} cases, seed {seed}, byte-identical{mode}")
         return True
 
     # locate the first differing line for the report
@@ -94,13 +191,13 @@ def check_group(group: str, seed: int, n: int, show: int, require: bool, num: in
     cl = cases.split("\n")
     for i, (w, g) in enumerate(zip(wl, gl)):
         if w != g:
-            print(f"not ok {num} - common:{group} # case {i+1} differs")
+            print(f"not ok {num} - common:{group} # case {i+1} differs{mode}")
             print(f"# case: {cl[i][:200]}")
             print(f"#   ref: {w[:120].decode(errors='replace')}")
             print(f"#   port: {g[:120].decode(errors='replace')}")
             break
     else:
-        print(f"not ok {num} - common:{group} # output lengths differ ({len(want)} vs {len(got)})")
+        print(f"not ok {num} - common:{group} # output lengths differ ({len(want)} vs {len(got)}){mode}")
     if show:
         print(f"# --show {show}: {cl[show-1][:400]}")
     return False
@@ -113,6 +210,8 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--n", type=int, default=100)
     ap.add_argument("--show", type=int, default=0)
+    ap.add_argument("--reference-as-port", action="store_true",
+                    help="run the C reference as the port: the original against itself")
     args = ap.parse_args()
 
     if not args.all and not args.group:
@@ -125,7 +224,8 @@ def main() -> int:
     print(f"1..{len(groups)}")
     ok = True
     for i, g in enumerate(groups, 1):
-        passed = check_group(g, seed + i, args.n, args.show, require=not args.all, num=i)
+        passed = check_group(g, seed + i, args.n, args.show, require=not args.all, num=i,
+                             ref_as_port=args.reference_as_port)
         ok = ok and passed
     return 0 if ok else 1
 

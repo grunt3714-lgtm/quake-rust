@@ -44,7 +44,7 @@ parity:
     - {id: "common:byteorder", what: "the byte-order swaps of ref/common.c answer like the original", kind: function, checks: [diff-byteorder]}
     - {id: "common:msg", what: "the MSG_*/SZ_* message stream of ref/common.c behaves like the original, overreads of stale buffer content included", kind: function, checks: [diff-msg]}
     - {id: "common:parse", what: "COM_Parse, va and the COM_ path helpers of ref/common.c answer like the original", kind: function, checks: [diff-parse]}
-    - {id: "common:filesystem", what: "COM_FindFile, COM_LoadFile and the pak loader of ref/common.c read id's shareware pak0.pak exactly like the original: the same file list, the same bytes, the same failures"}
+    - {id: "common:filesystem", what: "COM_FindFile, COM_LoadFile and the pak loader of ref/common.c read id's shareware pak0.pak exactly like the original: the same file list, the same bytes, the same failures", kind: function, checks: [diff-filesystem]}
     - {id: "engine:zone-cvar-cmd", what: "the zone and hunk allocators, cvars and the command buffer (ref/zone.c, ref/cvar.c, ref/cmd.c) behave like the original on generated command streams"}
     - {id: "engine:mathlib", what: "the vector and angle math of ref/mathlib.c answers like the original, bit for bit on floats"}
     - {id: "engine:models", what: "every BSP map, alias model and sprite of the shareware data, and the WAD, loads into the same structures as the original (ref/model.c, ref/wad.c)"}
@@ -76,6 +76,10 @@ checks:
   - {id: diff-byteorder, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: false, command: "python3 scripts/checks/diff.py byteorder --n 200"}
   - {id: diff-msg, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: false, command: "python3 scripts/checks/diff.py msg --n 200"}
   - {id: diff-parse, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: false, command: "python3 scripts/checks/diff.py parse --n 200"}
+  # The filesystem group reads id's shareware pak0.pak. The board fetches the
+  # zip below, checks its sha256 and unpacks it under $SWARM_DATA; diff.py finds
+  # ID1/PAK0.PAK there and checks that file's own sha256 (35a9c5...46af) too.
+  - {id: diff-filesystem, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: false, command: "python3 scripts/checks/diff.py filesystem --n 200", data: [{name: quake106, url: "https://archive.org/download/msdos_Quake106_shareware_201702/msdos_Quake106_shareware.zip", sha256: "920f4609801d0bdbea5b6738cec49da846df4ff8ce0d46c901ea080dd4437833", unpack: zip, description: "id Software's Quake 1.06 shareware release (ID1/PAK0.PAK inside); Internet Archive copy, md5 b0c156697e09acda0d47e76685383147"}]}
 
 protected_paths: [ref/**, scripts/**, rust/Cargo.toml, rust/src/lib.rs, rust/src/common/mod.rs, rust/src/bin/**]
 
@@ -128,6 +132,13 @@ tasks:
       statement: "Port the parse and path functions of ref/common.c (COM_Parse, va, COM_SkipPath, COM_StripExtension, COM_FileExtension, COM_FileBase, COM_DefaultExtension) to rust/src/common/parse.rs. The C original is the specification: same inputs, byte-identical answers -- including COM_Parse's signed-char whitespace rule (high bytes count as whitespace) and va()'s need to reproduce glibc's printf formatting bit for bit for the conversions the generator uses (%%, %s, %d, %i, %u, %o, %x, %X, %c, %p, with widths and flags). The harness signatures are fixed (rust/src/bin/harness.rs; protected). Safe Rust, no dependencies. Check locally, in the project image: python3 scripts/checks/diff.py parse."
       extra_checks:
         - {id: parse-diff, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: true, command: "python3 scripts/checks/diff.py parse --n 200"}
+    - id: port-common-filesystem
+      title: "Port the file search and pak loader of ref/common.c"
+      kind: hard
+      points: 20
+      statement: "Port the file search and pak loader of ref/common.c (COM_FindFile, COM_LoadFile, COM_LoadPackFile, COM_AddGameDirectory) to rust/src/common/filesystem.rs. The C original is the specification: it reads id's shareware pak0.pak, which the check fetches and unpacks under $SWARM_DATA (see the data pin), and the port must give the same file list, the same bytes and the same failures. The harness protocol for this group is in ref/harness/common_harness.c (filesystem group); the Rust side of it (a FileSystem type and its dispatch in rust/src/bin/harness.rs, which is protected) is not in the repo yet and has to be added first, by a repo admin: a rules PR cannot carry it with port code. Safe Rust, no dependencies. Check locally, in the project image, with the shareware data unpacked under SWARM_DATA: python3 scripts/checks/diff.py filesystem (TAP; --show K prints one differing case)."
+      extra_checks:
+        - {id: filesystem-diff, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: true, command: "python3 scripts/checks/diff.py filesystem --n 200", data: [{name: quake106, url: "https://archive.org/download/msdos_Quake106_shareware_201702/msdos_Quake106_shareware.zip", sha256: "920f4609801d0bdbea5b6738cec49da846df4ff8ce0d46c901ea080dd4437833", unpack: zip, description: "id Software's Quake 1.06 shareware release (ID1/PAK0.PAK inside); Internet Archive copy, md5 b0c156697e09acda0d47e76685383147"}]}
 
     - id: check-common-filesystem
       title: "Build the parity check for common:filesystem"

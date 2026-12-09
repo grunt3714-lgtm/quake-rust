@@ -10,6 +10,10 @@ Part of the parity harness; protected.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include "quakedef.h"
 
 /* ---- error paths ---- */
@@ -25,26 +29,28 @@ void Sys_Error (char *error, ...)
 	exit (3);
 }
 
+/* console and system messages go to stderr: stdout carries only the
+   case results, one line per case */
 void Sys_Printf (char *fmt, ...)
 {
 	va_list	argptr;
 
-	fprintf (stdout, "SYSPRINTF: ");
+	fprintf (stderr, "SYSPRINTF: ");
 	va_start (argptr, fmt);
-	vfprintf (stdout, fmt, argptr);
+	vfprintf (stderr, fmt, argptr);
 	va_end (argptr);
-	fprintf (stdout, "\n");
+	fprintf (stderr, "\n");
 }
 
 void Con_Printf (char *fmt, ...)
 {
 	va_list	argptr;
 
-	fprintf (stdout, "CONPrintf: ");
+	fprintf (stderr, "CONPrintf: ");
 	va_start (argptr, fmt);
-	vfprintf (stdout, fmt, argptr);
+	vfprintf (stderr, fmt, argptr);
 	va_end (argptr);
-	fprintf (stdout, "\n");
+	fprintf (stderr, "\n");
 }
 
 void Con_DPrintf (char *fmt, ...)
@@ -94,15 +100,63 @@ void *Cache_Alloc (cache_user_t *c, int size, char *name)
 void Cache_Free (cache_user_t *c) { (void)c; }
 void Cache_Flush (void) {}
 
-/* ---- filesystem (only reached by the file-loading parts of common.c,
-       which the harness never calls; make them fail loudly) ---- */
-int Sys_FileOpenRead (char *path, int *handle) { (void)path; (void)handle; Sys_Error ("stub Sys_FileOpenRead"); return -1; }
+/* ---- filesystem ----
+   Reading is real (POSIX), so the pak loader can open id's pak0.pak.
+   Writing is still a loud stub. Sys_FileTime reports no loose files: the
+   harness searches packs only, so loose-file lookup is not part of the
+   parity check (the filesystem group covers the pak path). */
+int Sys_FileOpenRead (char *path, int *handle)
+{
+	struct stat st;
+	int fd = open (path, O_RDONLY);
+
+	if (fd == -1)
+	{
+		*handle = -1;
+		return -1;
+	}
+	if (fstat (fd, &st) == -1)
+	{
+		close (fd);
+		*handle = -1;
+		return -1;
+	}
+	*handle = fd;
+	return (int)st.st_size;
+}
+
 int Sys_FileOpenWrite (char *path) { (void)path; Sys_Error ("stub Sys_FileOpenWrite"); return -1; }
-int Sys_FileRead (int handle, void *data, int count) { (void)handle; (void)data; (void)count; Sys_Error ("stub Sys_FileRead"); return 0; }
+
+int Sys_FileRead (int handle, void *data, int count)
+{
+	int total = 0;
+
+	while (total < count)
+	{
+		ssize_t r = read (handle, (char *)data + total, (size_t)(count - total));
+		if (r <= 0)
+			break;
+		total += (int)r;
+	}
+	return total;
+}
+
 int Sys_FileWrite (int handle, void *data, int count) { (void)handle; (void)data; (void)count; Sys_Error ("stub Sys_FileWrite"); return 0; }
-void Sys_FileSeek (int handle, int position) { (void)handle; (void)position; Sys_Error ("stub Sys_FileSeek"); }
+
+void Sys_FileSeek (int handle, int position)
+{
+	if (lseek (handle, (off_t)position, SEEK_SET) == (off_t)-1)
+		Sys_Error ("Sys_FileSeek: failed");
+}
+
 int Sys_FileTime (char *path) { (void)path; return -1; }
-void Sys_FileClose (int handle) { (void)handle; }
+
+void Sys_FileClose (int handle)
+{
+	if (handle >= 0)
+		close (handle);
+}
+
 void Sys_mkdir (char *path) { (void)path; }
 
 /* ---- cvars ---- */

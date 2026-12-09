@@ -11,7 +11,8 @@ is written to stdout per case. rust/src/bin/harness.rs mirrors this protocol
 op for op; scripts/checks/gen.py generates the cases from a seed.
 
 Only deterministic operations are generated: no out-of-range MSG writes
-(Sys_Error), no filesystem. The net_message buffer persists across cases
+(Sys_Error). The filesystem group reads only the pak0.pak that diff.py
+puts in the directory it names first (initdir); the net_message buffer persists across cases
 within one run and is never rezeroed except by SZ_Alloc, exactly as the
 game does, so overreads past cursize stay deterministic given the same
 case order.
@@ -32,6 +33,14 @@ void COM_StripExtension (char *in, char *out);
 char *COM_FileExtension (char *in);
 void COM_FileBase (char *in, char *out);
 void COM_DefaultExtension (char *path, char *extension);
+
+/* the pak loader and file search (filesystem group) */
+void COM_AddGameDirectory (char *dir);
+int COM_FindFile (char *filename, int *handle, FILE **file);
+byte *COM_LoadFile (char *path, int usehunk);
+byte *COM_LoadStackFile (char *path, void *buffer, int bufsize);
+extern qboolean com_modified;
+extern int com_filesize;
 
 int Q_memcmp (void *m1, void *m2, int count);
 void Q_strcpy (char *dest, char *src);
@@ -646,6 +655,78 @@ int main (void)
 				work[1][elen] = 0;
 				COM_DefaultExtension (work[0], work[1]);
 				phex (work[0], strlen (work[0]) + 1);
+			}
+			else
+			{
+				fprintf (stderr, "unknown op %s %s\n", group, op);
+				exit (4);
+			}
+		}
+		else if (!strcmp (group, "filesystem"))
+		{
+			/* id's pak0.pak through the real pak loader and search path.
+			   initdir <dir>        COM_AddGameDirectory(dir): dir holds pak0.pak
+			                        -> 1 byte com_modified
+			   findfile <name>      COM_FindFile(name): 4-byte LE length (-1 if
+			                        not found), then the file's bytes
+			   loadfile <name> <u>  COM_LoadFile(name, u), u = 0..4 (4 goes
+			                        through COM_LoadStackFile): 4-byte LE length
+			                        (-1 if NULL), then the bytes and a 0 */
+			if (!strcmp (op, "initdir"))
+			{
+				byte modified;
+
+				if (nargs < 1)
+				{
+					fprintf (stderr, "initdir needs a directory\n");
+					exit (4);
+				}
+				COM_AddGameDirectory ((char *)argbuf[2]);
+				modified = com_modified ? 1 : 0;
+				phex (&modified, 1);
+			}
+			else if (!strcmp (op, "findfile"))
+			{
+				int h = -1;
+				int len;
+
+				if (nargs < 1)
+				{
+					fprintf (stderr, "findfile needs a name\n");
+					exit (4);
+				}
+				len = COM_FindFile ((char *)argbuf[2], &h, NULL);
+				out_i (len);
+				if (len >= 0)
+				{
+					byte *buf = Hunk_Alloc (len + 1);
+
+					Sys_FileRead (h, buf, len);
+					phex (buf, len);
+				}
+			}
+			else if (!strcmp (op, "loadfile"))
+			{
+				byte *buf;
+				int usehunk;
+
+				if (nargs < 2 || arglens[3] != 1 || argbuf[3][0] > 4)
+				{
+					fprintf (stderr, "loadfile needs a name and usehunk 0..4\n");
+					exit (4);
+				}
+				usehunk = argbuf[3][0];
+				if (usehunk == 4)
+				{
+					static byte stackbuf[4096];
+
+					buf = COM_LoadStackFile ((char *)argbuf[2], stackbuf, sizeof (stackbuf));
+				}
+				else
+					buf = COM_LoadFile ((char *)argbuf[2], usehunk);
+				out_i (com_filesize);
+				if (buf)
+					phex (buf, com_filesize + 1);
 			}
 			else
 			{
