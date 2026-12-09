@@ -36,6 +36,9 @@ fn out_f(out: &mut Vec<u8>, f: f32) {
 }
 
 fn unhex(s: &[u8]) -> Vec<u8> {
+    if s == b"-" {
+        return Vec::new(); // an empty argument, written as "-" by gen.py
+    }
     let mut v = Vec::with_capacity(s.len() / 2);
     let mut i = 0;
     while i + 1 < s.len() {
@@ -88,8 +91,10 @@ fn main() {
             // ------------------------------------------------------------
             ("strings", "memset") => {
                 let (buf, fill, count) = (&args[0], args[1][0] as i32, u16(&args[2]));
+                // count may exceed the argument (the C harness writes past it
+                // and prints only the argument's length), so size for both
                 let mut dest = vec![0u8; buf.len().max(count)];
-                dest.copy_from_slice(buf);
+                dest[..buf.len()].copy_from_slice(buf);
                 strings::q_memset(&mut dest, fill, count);
                 phex(&mut h.out, &dest[..buf.len()]);
             }

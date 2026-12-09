@@ -5,7 +5,9 @@ picks the seed per lease, so cases can't be tuned to.
 
 Case file format (see ref/harness/common_harness.c):
     <group> <op> <hexarg>...
-One line per case; all arguments are hex-encoded bytes.
+One line per case; all arguments are hex-encoded bytes. An empty argument
+is written as "-" (a token of its own), so no argument can vanish from the
+line and shift the ones after it.
 """
 import random
 import struct
@@ -29,8 +31,16 @@ def nul_terminated(r: random.Random, lo: int, hi: int) -> bytes:
     return rnd_text(r, lo, hi) + b"\x00"
 
 
+EMPTY = "-"
+
+
+def tok(p: bytes) -> str:
+    """One argument token: lowercase hex, or EMPTY for a zero-length argument."""
+    return p.hex() or EMPTY
+
+
 def hexs(*parts: bytes) -> str:
-    return b" ".join(p.hex().encode() for p in parts).decode()
+    return " ".join(tok(p) for p in parts)
 
 
 # ---------------------------------------------------------------- strings
@@ -96,9 +106,9 @@ def gen_strings(r: random.Random, n: int):
                 b = bytes(b)
             else:
                 b = rnd_text(r, 0, 40)
-            if op == "strncmp":
+            if op in ("strncmp", "strncasecmp"):
                 count = r.randrange(0, 50)
-                lines.append(f"strings strncmp {hexs(a, b, struct.pack('<H', count))}")
+                lines.append(f"strings {op} {hexs(a, b, struct.pack('<H', count))}")
             else:
                 lines.append(f"strings {op} {hexs(a, b)}")
         elif op == "atoi":
@@ -192,7 +202,7 @@ def gen_parse(r: random.Random, n: int):
             ln = r.randrange(0, 200)
             text = bytes(r.choice(PARSE_CHARS) for _ in range(ln))
             # keep tokens under the 1024 com_token buffer
-            lines.append(f"parse com_parse {text.hex()}")
+            lines.append(f"parse com_parse {tok(text)}")
         elif op == "va":
             nconv = r.randrange(0, 5)
             fmt = bytearray()
@@ -211,7 +221,7 @@ def gen_parse(r: random.Random, n: int):
                     fmt += rnd_text(r, 0, 6)
             if r.random() < 0.3:
                 fmt += b"%%"
-            lines.append("parse va " + " ".join([fmt.hex()] + [a.hex() for a in args]))
+            lines.append("parse va " + " ".join([tok(bytes(fmt))] + [tok(a) for a in args]))
         elif op == "defext":
             path = gen_path(r)
             ext = r.choice([b".txt", b".md2", b".pak", b".0", b".", b".cfg", b""])

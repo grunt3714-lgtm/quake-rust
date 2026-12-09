@@ -91,11 +91,17 @@ static int unhex (char c)
 	exit (4);
 }
 
-/* decode one hex token (up to the next space) into buf; returns length */
+/* decode one hex token (up to the next space) into buf; returns length.
+   "-" is an empty argument (gen.py writes it that way) */
 static int decode (const char *s, byte *buf, int max)
 {
 	int n = 0;
 
+	if (s[0] == '-' && (s[1] == 0 || s[1] == ' '))
+	{
+		buf[0] = 0;
+		return 0;
+	}
 	while (*s && *s != ' ')
 	{
 		if (n + 1 >= max || !s[1])
