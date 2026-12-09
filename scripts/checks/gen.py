@@ -458,11 +458,128 @@ def gen_sound(r: random.Random, n: int, pak_sounds: list):
     return lines
 
 
+# ------------------------------------------------------------------ mathlib
+
+# the argument layout of each op is in ref/harness/mathlib_harness.c
+MATHLIB_OPS = ["dot", "length", "normalize", "inverse", "scale", "ma", "add", "sub",
+               "cross", "compare", "anglemod", "angvec", "perp", "proj", "rotate",
+               "concatrot", "concattr", "boxonplane", "log2", "gcd", "inv24", "fdivmod"]
+
+
+def mfl(r: random.Random) -> float:
+    """A finite float the engine's math sees, rounded to float32. No NaN or
+    infinity: the original's answers there are not a contract."""
+    k = r.random()
+    if k < 0.05:
+        x = r.choice([0.0, -0.0])
+    elif k < 0.15:
+        x = float(r.randint(-8, 8))
+    elif k < 0.55:
+        x = r.uniform(-1000.0, 1000.0)
+    elif k < 0.65:
+        x = r.uniform(-1e-3, 1e-3)
+    elif k < 0.90:
+        x = math.copysign(10 ** r.uniform(-6, 6), r.random() - 0.5)
+    else:
+        x = r.choice([0.5, -0.5, 1.0, -1.0, 45.0, 90.0, -90.0, 180.0, -180.0, 360.0])
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def mvec(r: random.Random) -> list:
+    return [mfl(r) for _ in range(3)]
+
+
+def mnonzero(r: random.Random) -> list:
+    """a vector that is not zero (a normal or a direction the math divides by)"""
+    v = mvec(r)
+    if all(c == 0.0 for c in v):
+        v[r.randrange(3)] = 1.0
+    return v
+
+
+def mp(*parts) -> str:
+    """the hex tokens for floats (4 bytes), ints (4 bytes) and bytes, all little
+    endian, as ref/harness/mathlib_harness.c reads them"""
+    out = []
+    for p in parts:
+        if isinstance(p, float):
+            out.append(struct.pack("<f", p).hex())
+        elif isinstance(p, list):
+            out.extend(struct.pack("<f", c).hex() for c in p)
+        else:
+            out.append(struct.pack("<i", p).hex())
+    return " ".join(out)
+
+
+def gen_mathlib(r: random.Random, n: int):
+    lines = []
+    for _ in range(n):
+        op = r.choice(MATHLIB_OPS)
+        if op in ("dot", "cross", "add", "sub", "compare"):
+            args = mp(mvec(r), mvec(r))
+        elif op == "proj":
+            args = mp(mvec(r), mnonzero(r))
+        elif op == "length" or op == "normalize" or op == "inverse" or op == "perp":
+            args = mp(mvec(r))
+        elif op == "scale":
+            args = mp(mvec(r), mfl(r))
+        elif op == "ma":
+            args = mp(mvec(r), mfl(r), mvec(r))
+        elif op == "anglemod":
+            args = mp(mfl(r))
+        elif op == "angvec":
+            args = mp(mvec(r))
+        elif op == "rotate":
+            args = mp(mnonzero(r), mvec(r), mfl(r))
+        elif op == "concatrot":
+            args = mp([mfl(r) for _ in range(18)])
+        elif op == "concattr":
+            args = mp([mfl(r) for _ in range(24)])
+        elif op == "boxonplane":
+            mins = mvec(r)
+            maxs = [m + abs(mfl(r)) for m in mins]
+            typ = r.randrange(6)
+            if typ < 3:
+                normal = [0.0, 0.0, 0.0]
+                normal[typ] = r.choice([1.0, -1.0])
+            else:
+                normal = mnonzero(r)
+            signbits = sum(1 << j for j in range(3) if normal[j] < 0)
+            dist = mfl(r)
+            args = (mp(mins, maxs, dist, normal)
+                    + " " + struct.pack("<I", typ).hex()[:2]
+                    + " " + struct.pack("<I", signbits).hex()[:2])
+        elif op == "log2":
+            args = mp(r.randrange(0, 2 ** 31) if r.random() < 0.7 else r.randrange(0, 64))
+        elif op == "gcd":
+            args = mp(r.randrange(0, 100000), r.randrange(0, 100000))
+        elif op == "inv24":
+            # 0..255 answer 0xffffffff; above 512 the 16.16 result fits an int.
+            # Half the cases sit where 2^40/val is just below a half-integer, so
+            # the +0.5 rounding is tested at its boundary, not only at random.
+            if r.random() < 0.3:
+                v = r.randrange(0, 256)
+            elif r.random() < 0.5:
+                v = r.randrange(600, 2 ** 31)
+            else:
+                v = r.randrange(600, 2 ** 31)
+                while not (0.495 <= (2 ** 40 / v) % 1.0 < 0.505):
+                    v = r.randrange(600, 2 ** 31)
+            args = mp(v)
+        elif op == "fdivmod":
+            numer = float(r.randint(-10 ** 9, 10 ** 9))
+            denom = float(r.randint(1, 10 ** 6))
+            args = " ".join([struct.pack("<d", numer).hex(), struct.pack("<d", denom).hex()])
+        lines.append(f"mathlib {op} {args}")
+    return lines
+
+
 GENERATORS = {
     "strings": gen_strings,
     "byteorder": gen_byteorder,
     "msg": gen_msg,
     "parse": gen_parse,
+    "mathlib": gen_mathlib,
 }
 
 

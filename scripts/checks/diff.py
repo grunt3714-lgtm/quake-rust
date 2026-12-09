@@ -23,6 +23,11 @@ The models group (engine:models) checks the loaders of ref/model.c and ref/wad.c
 on every BSP map, alias model and sprite of the shareware pak0.pak, and on
 gfx.wad, plus generated loads, near misses and lookups.
 
+The mathlib group (engine:mathlib) runs the vector and angle math of ref/mathlib.c
+(dot products, normalisation, AngleVectors, the matrix concatenations, BoxOnPlaneSide,
+FloorDivMod ...) on generated inputs, and compares every result as its IEEE bit
+pattern: a float that differs in one bit is a failure. No data is needed.
+
 The filesystem group needs id's shareware data: the board fetches it (see
 the `data:` pin in swarm.yaml) and sets SWARM_DATA to where it was unpacked.
 diff.py finds ID1/PAK0.PAK under it and checks its sha256, so a different
@@ -44,7 +49,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "scripts", "checks"))
 import gen  # noqa: E402
 
-GROUPS = ["strings", "byteorder", "msg", "parse", "filesystem", "models", "sound"]
+GROUPS = ["strings", "byteorder", "msg", "parse", "filesystem", "models", "sound", "mathlib"]
 DOMAIN_FILES = ["ref/common.c", "ref/crc.c"]
 HARNESS_FILES = ["ref/harness/common_harness.c", "ref/harness/stubs.c"]
 CC_FLAGS = ["-O2", "-w", "-ffp-contract=off", "-I", "ref", "-I", "ref/harness"]
@@ -59,12 +64,17 @@ MODELS_HARNESS = ["ref/harness/models_harness.c", "ref/harness/models_stubs.c"]
 PORT_FILES = {g: f"rust/src/common/{g}.rs" for g in GROUPS}
 PORT_FILES["models"] = "rust/src/engine/models.rs"
 PORT_FILES["sound"] = "rust/src/engine/sound.rs"
+PORT_FILES["mathlib"] = "rust/src/engine/mathlib.rs"
 
 # the sound group links the sound system with its own platform (sound_stubs.c:
 # virtual files, a DMA buffer in memory); the common code is the original's
 SOUND_FILES = ["ref/common.c", "ref/crc.c", "ref/mathlib.c", "ref/snd_dma.c",
                "ref/snd_mix.c", "ref/snd_mem.c"]
 SOUND_HARNESS = ["ref/harness/sound_harness.c", "ref/harness/sound_stubs.c"]
+
+# the mathlib group links ref/mathlib.c alone: its harness supplies Sys_Error
+MATHLIB_FILES = ["ref/mathlib.c"]
+MATHLIB_HARNESS = ["ref/harness/mathlib_harness.c"]
 
 # id Software's shareware pak0.pak (from quake106 shareware, ID1/PAK0.PAK)
 PAK0_SHA256 = "35a9c55e5e5a284a159ad2a62e0e8def23d829561fe2f54eb402dbc0a9a946af"
@@ -274,6 +284,20 @@ def build_sound_ref(build_dir: str) -> str:
     return path
 
 
+def build_mathlib_ref(build_dir: str) -> str:
+    h = hashlib.sha256()
+    for f in MATHLIB_FILES + MATHLIB_HARNESS:
+        with open(os.path.join(ROOT, f), "rb") as fh:
+            h.update(fh.read())
+    h.update(" ".join(CC_FLAGS).encode())
+    tag = "mathlib_ref_" + h.hexdigest()[:16]
+    path = os.path.join(build_dir, tag)
+    if not os.path.exists(path):
+        cmd = ["gcc", *CC_FLAGS] + MATHLIB_FILES + MATHLIB_HARNESS + ["-lm", "-o", path]
+        subprocess.run(cmd, cwd=ROOT, check=True)
+    return path
+
+
 def pak_sounds(pak: str) -> list:
     """(name, wav bytes) for every sound/*.wav in the pak, in directory order;
     the name is relative to sound/ (the loader adds that prefix)."""
@@ -298,7 +322,8 @@ def sound_cases(seed: int, n: int):
 def check_group(group: str, seed: int, n: int, show: int, require: bool, num: int,
                 ref_as_port: bool = False) -> bool:
     """Returns True when the group passes (or is a skip that counts)."""
-    label = {"models": "engine:models", "sound": "sound:scripted"}.get(group, f"common:{group}")
+    label = {"models": "engine:models", "sound": "sound:scripted",
+             "mathlib": "engine:mathlib"}.get(group, f"common:{group}")
     if not ported(group) and not ref_as_port:
         if require:
             print(f"not ok {num} - {label} # group not ported yet (todo! or no file in {PORT_FILES[group]})")
@@ -330,6 +355,8 @@ def check_group(group: str, seed: int, n: int, show: int, require: bool, num: in
         ref = build_models_ref(build_dir)
     elif group == "sound":
         ref = build_sound_ref(build_dir)
+    elif group == "mathlib":
+        ref = build_mathlib_ref(build_dir)
     else:
         ref = build_ref(build_dir)
     port = ref if ref_as_port else build_port(build_dir)

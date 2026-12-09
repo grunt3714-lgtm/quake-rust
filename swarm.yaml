@@ -46,7 +46,7 @@ parity:
     - {id: "common:parse", what: "COM_Parse, va and the COM_ path helpers of ref/common.c answer like the original", kind: function, checks: [diff-parse]}
     - {id: "common:filesystem", what: "COM_FindFile, COM_LoadFile and the pak loader of ref/common.c read id's shareware pak0.pak exactly like the original: the same file list, the same bytes, the same failures", kind: function, checks: [diff-filesystem]}
     - {id: "engine:zone-cvar-cmd", what: "the zone and hunk allocators, cvars and the command buffer (ref/zone.c, ref/cvar.c, ref/cmd.c) behave like the original on generated command streams"}
-    - {id: "engine:mathlib", what: "the vector and angle math of ref/mathlib.c answers like the original, bit for bit on floats"}
+    - {id: "engine:mathlib", what: "the vector and angle math of ref/mathlib.c answers like the original, bit for bit on floats", kind: function, checks: [diff-mathlib]}
     - {id: "engine:models", what: "every BSP map, alias model and sprite of the shareware data, and the WAD, loads into the same structures as the original (ref/model.c, ref/wad.c)", kind: function, checks: [diff-models]}
     - {id: "server:progs", what: "the QuakeC VM (ref/pr_exec.c, ref/pr_edict.c, ref/pr_cmds.c) runs the shareware progs.dat like the original: the same edicts and globals after every builtin and every frame"}
     - {id: "server:physics", what: "server physics, movement and the world (ref/sv_phys.c, ref/sv_move.c, ref/sv_user.c, ref/world.c, ref/sv_main.c) give the same server state as the original after every frame of the shareware demos and of scripted play"}
@@ -88,6 +88,9 @@ checks:
   # The sound group runs the sound system (ref/snd_dma.c, snd_mix.c, snd_mem.c) on scripted
   # events, generated WAVs and the pak's own sound/*.wav (the same pinned pak as diff-filesystem).
   - {id: diff-sound, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 1200, memory_mb: 2048, required: false, command: "python3 scripts/checks/diff.py sound --n 200", data: [{name: quake106, url: "https://archive.org/download/msdos_Quake106_shareware_201702/msdos_Quake106_shareware.zip", sha256: "920f4609801d0bdbea5b6738cec49da846df4ff8ce0d46c901ea080dd4437833", unpack: zip, description: "id Software's Quake 1.06 shareware release (ID1/PAK0.PAK inside); Internet Archive copy, md5 b0c156697e09acda0d47e76685383147"}]}
+  # The mathlib group runs the vector and angle math of ref/mathlib.c on generated inputs and compares
+  # every result as its IEEE bit pattern. No data is needed.
+  - {id: diff-mathlib, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: false, command: "python3 scripts/checks/diff.py mathlib --n 200"}
 
 protected_paths: [ref/**, scripts/**, rust/Cargo.toml, rust/src/lib.rs, rust/src/common/mod.rs, rust/src/bin/**]
 
@@ -233,6 +236,14 @@ tasks:
       statement: "Port the sound system to rust/src/engine/sound.rs: ref/snd_dma.c (S_StartSound, S_StaticSound, S_StopSound, S_Update, S_Update_, GetSoundtime, SND_PickChannel, SND_Spatialize), ref/snd_mix.c (the paint and the DMA transfer) and ref/snd_mem.c (S_LoadSound, ResampleSfx, GetWavinfo). The C original is the specification: the port must mix the same PCM and leave the same channel state for the same script. The arithmetic is part of the answer: volumes and spatialization are single-precision, in the order the C uses them; the resampler's step is a float; an identical sound started in the same frame takes its offset from glibc's rand(). The harness protocol is in ref/harness/sound_harness.c; its Rust side (a sound dispatch in rust/src/bin/harness.rs, which is protected) is not in the repo yet and has to be added first, by a repo admin: a rules PR cannot carry it with port code. Safe Rust, no dependencies. Check locally, in the project image, with the shareware data unpacked under SWARM_DATA: python3 scripts/checks/diff.py sound (TAP; --show K prints one differing case)."
       extra_checks:
         - {id: sound-diff, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 1200, memory_mb: 2048, required: true, command: "python3 scripts/checks/diff.py sound --n 200", data: [{name: quake106, url: "https://archive.org/download/msdos_Quake106_shareware_201702/msdos_Quake106_shareware.zip", sha256: "920f4609801d0bdbea5b6738cec49da846df4ff8ce0d46c901ea080dd4437833", unpack: zip, description: "id Software's Quake 1.06 shareware release (ID1/PAK0.PAK inside); Internet Archive copy, md5 b0c156697e09acda0d47e76685383147"}]}
+
+    - id: port-engine-mathlib
+      title: "Port the vector and angle math of ref/mathlib.c"
+      kind: medium
+      points: 10
+      statement: "Port the vector and angle math of ref/mathlib.c (DotProduct and _DotProduct, _VectorAdd and _VectorSubtract, CrossProduct, VectorCompare, VectorMA, VectorNormalize, VectorInverse, VectorScale, Length, PerpendicularVector, ProjectPointOnPlane, RotatePointAroundVector, AngleVectors, anglemod, R_ConcatRotations, R_ConcatTransforms, BoxOnPlaneSide, Q_log2, FloorDivMod, GreatestCommonDivisor, Invert24To16) to rust/src/engine/mathlib.rs. The C original is the specification, bit for bit on every float: the same single-precision arithmetic in the same order, sqrt and sin/cos as the C calls them (double, then rounded to float where the C rounds), the (int) truncations and the 16.16 angle mask, and the half-up rounding of Invert24To16. The harness protocol is in ref/harness/mathlib_harness.c (the mathlib group: one hex-encoded argument per token, little endian); its Rust side (a mathlib dispatch in rust/src/bin/harness.rs, which is protected) is not in the repo yet and has to be added first, by a repo admin: a rules PR cannot carry it with port code. Safe Rust, no dependencies. Check locally, in the project image: python3 scripts/checks/diff.py mathlib (TAP; --show K prints one differing case)."
+      extra_checks:
+        - {id: mathlib-diff, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: true, command: "python3 scripts/checks/diff.py mathlib --n 200"}
 
 templates:
   parity-list:
