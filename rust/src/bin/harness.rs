@@ -257,11 +257,34 @@ fn main() {
                 let mut ai = 1usize;
                 let mut k = 0;
                 while k < fmt.len() && convs.len() < 8 {
-                    if fmt[k] == b'%' && k + 1 < fmt.len() && fmt[k + 1] != b'%'
-                        && b"diuoxXcsp".contains(&fmt[k + 1])
-                    {
-                        let c = fmt[k + 1];
-                        k += 1;
+                    // spec end: skip flags, width and precision, as the C
+                    // harness's va_spec_end does; "%%" consumes both bytes
+                    let mut e: Option<usize> = None;
+                    if fmt[k] == b'%' {
+                        let mut j = k + 1;
+                        if j < fmt.len() && fmt[j] == b'%' {
+                            k += 1;
+                        } else {
+                            while j < fmt.len() && b"-+ #0".contains(&fmt[j]) {
+                                j += 1;
+                            }
+                            while j < fmt.len() && fmt[j].is_ascii_digit() {
+                                j += 1;
+                            }
+                            if j < fmt.len() && fmt[j] == b'.' {
+                                j += 1;
+                                while j < fmt.len() && fmt[j].is_ascii_digit() {
+                                    j += 1;
+                                }
+                            }
+                            if j < fmt.len() && fmt[j] != 0 && b"diuoxXcsp".contains(&fmt[j]) {
+                                e = Some(j);
+                            }
+                        }
+                    }
+                    if let Some(j) = e {
+                        let c = fmt[j];
+                        k = j;
                         if ai >= args.len() {
                             break;
                         }
