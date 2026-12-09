@@ -22,15 +22,16 @@ environment:
 
 # What the owner expects. The board refuses a project without this.
 acceptance:
-  finished_when: "The Quake 1 engine is ported to Rust under rust/: every deterministic subsystem gives byte-identical answers to the C original on fresh generated inputs, and the whole engine builds from rust/ and plays like the original."
+  finished_when: "The whole Quake 1 engine is ported to Rust under rust/ and plays exactly like the C original: every parity item below -- the common code, the QuakeC VM and physics, the client, the software and GL renderers, sound, UI, networking, input and video -- is met by a check that runs the port and the original side by side on the same inputs (generated cases, or id's shareware data and demos) and finds no difference."
   matches_an_original: true
   expectations:
     - {id: deterministic-core, what: "every ported function group answers exactly like the C original on inputs neither side has seen", checks: [diff-strings, diff-byteorder, diff-msg, diff-parse]}
     - {id: builds, what: "the port builds offline in the pinned image and the harness runs on every PR", checks: [port]}
-    - {id: engine-behaviour, what: "the full engine -- renderer, sound, UI, networking -- plays like the original", unverified: "these need a display and the game's data files, which are not redistributable; no automated check for them exists yet, and parity items for them are excluded below"}
+  # The rest of the engine -- renderer, sound, UI, networking, input, video -- is in the parity list below.
+  # None of it is excluded: each item is a gap until a check proves it, and the project is not at parity
+  # until every item is met.
   out_of_scope:
-    - "the game's asset files (pak0.pak and similar): id released the source, not the data"
-    - "byte-parity of GPU-rendered frames: driver output is not comparable bit for bit"
+    - "committing id's data files to this repository: checks fetch id's shareware release themselves, pinned by sha256 (a check's `data:`), and never ship it"
 
 # The original. ref/ is the WinQuake tree of id-Software/Quake at the
 # pinned commit; it is protected, so a PR cannot edit the specification.
@@ -43,10 +44,20 @@ parity:
     - {id: "common:byteorder", what: "the byte-order swaps of ref/common.c answer like the original", kind: function, checks: [diff-byteorder]}
     - {id: "common:msg", what: "the MSG_*/SZ_* message stream of ref/common.c behaves like the original, overreads of stale buffer content included", kind: function, checks: [diff-msg]}
     - {id: "common:parse", what: "COM_Parse, va and the COM_ path helpers of ref/common.c answer like the original", kind: function, checks: [diff-parse]}
-    - {id: "common:filesystem", what: "the file-loading half of ref/common.c", excluded: "needs the game data files and a filesystem; the deterministic helpers around it are covered by common:parse"}
-    - {id: "renderer", what: "the OpenGL and software renderers", excluded: "GPU driver output is not comparable bit for bit; no automated check exists"}
-    - {id: "sound", what: "the sound mixer and its backends", excluded: "needs audio hardware or a capture; no automated check exists"}
-    - {id: "window-system", what: "input, video mode and window code", excluded: "needs a display server; no automated check exists"}
+    - {id: "common:filesystem", what: "COM_FindFile, COM_LoadFile and the pak loader of ref/common.c read id's shareware pak0.pak exactly like the original: the same file list, the same bytes, the same failures"}
+    - {id: "engine:zone-cvar-cmd", what: "the zone and hunk allocators, cvars and the command buffer (ref/zone.c, ref/cvar.c, ref/cmd.c) behave like the original on generated command streams"}
+    - {id: "engine:mathlib", what: "the vector and angle math of ref/mathlib.c answers like the original, bit for bit on floats"}
+    - {id: "engine:models", what: "every BSP map, alias model and sprite of the shareware data, and the WAD, loads into the same structures as the original (ref/model.c, ref/wad.c)"}
+    - {id: "server:progs", what: "the QuakeC VM (ref/pr_exec.c, ref/pr_edict.c, ref/pr_cmds.c) runs the shareware progs.dat like the original: the same edicts and globals after every builtin and every frame"}
+    - {id: "server:physics", what: "server physics, movement and the world (ref/sv_phys.c, ref/sv_move.c, ref/sv_user.c, ref/world.c, ref/sv_main.c) give the same server state as the original after every frame of the shareware demos and of scripted play"}
+    - {id: "client:demo", what: "the client (ref/cl_demo.c, ref/cl_parse.c, ref/cl_main.c, ref/cl_input.c, ref/cl_tent.c, ref/view.c, ref/chase.c) reaches the same client state as the original after every frame of the shareware demos"}
+    - {id: "host:frame-loop", what: "the host frame loop (ref/host.c, ref/host_cmd.c): `timedemo` of each shareware demo runs the same frames and prints the same console output as the original"}
+    - {id: "renderer:software", what: "the software renderer (ref/r_*.c, ref/d_*.c, ref/draw.c, ref/screen.c) draws every frame of the shareware timedemos byte-identical to the original's framebuffer, at the resolutions the check fixes"}
+    - {id: "renderer:gl", what: "the GL renderer (ref/gl_*.c) draws every frame of the shareware timedemos byte-identical to the original's, both run on the same pinned software rasterizer (Mesa llvmpipe) in the project image"}
+    - {id: "sound", what: "the sound system (ref/snd_dma.c, ref/snd_mix.c, ref/snd_mem.c) mixes byte-identical PCM to the original's for the shareware demos and for scripted sound events, captured through a null/capture backend"}
+    - {id: "ui", what: "the console, menus, status bar and key handling (ref/console.c, ref/menu.c, ref/sbar.c, ref/keys.c) draw the same frames and run the same commands as the original for scripted key input"}
+    - {id: "networking", what: "networking (ref/net_main.c, ref/net_dgrm.c, ref/net_loop.c, ref/net_udp.c): the port and the original exchange byte-identical datagrams over loopback and UDP, and a port client plays on an original server and the other way round"}
+    - {id: "window-system", what: "video mode, input and system code for Linux (ref/vid_x.c, ref/in_null.c, ref/sys_linux.c) behaves like the original under a pinned virtual display (Xvfb in the project image): the same modes, the same input-to-usercmd mapping"}
 
 checks:
   # The check every PR runs: all groups, unported ones skipped. Must pass
@@ -118,12 +129,83 @@ tasks:
       extra_checks:
         - {id: parse-diff, kind: test-suite, runner: verifier-local, output: tap, timeout_s: 900, memory_mb: 2048, required: true, command: "python3 scripts/checks/diff.py parse --n 200"}
 
+    - id: check-common-filesystem
+      title: "Build the parity check for common:filesystem"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item common:filesystem (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-engine-zone-cvar-cmd
+      title: "Build the parity check for engine:zone-cvar-cmd"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item engine:zone-cvar-cmd (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-engine-mathlib
+      title: "Build the parity check for engine:mathlib"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item engine:mathlib (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-engine-models
+      title: "Build the parity check for engine:models"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item engine:models (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-server-progs
+      title: "Build the parity check for server:progs"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item server:progs (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-server-physics
+      title: "Build the parity check for server:physics"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item server:physics (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-client-demo
+      title: "Build the parity check for client:demo"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item client:demo (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-host-frame-loop
+      title: "Build the parity check for host:frame-loop"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item host:frame-loop (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-renderer-software
+      title: "Build the parity check for renderer:software"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item renderer:software (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-renderer-gl
+      title: "Build the parity check for renderer:gl"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item renderer:gl (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-sound
+      title: "Build the parity check for sound"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item sound (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-ui
+      title: "Build the parity check for ui"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item ui (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-networking
+      title: "Build the parity check for networking"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item networking (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+    - id: check-window-system
+      title: "Build the parity check for window-system"
+      kind: hard
+      points: 20
+      statement: "Build the check that proves parity item window-system (see swarm.yaml parity.items), so the swarm can port it: a differential check in the style of scripts/checks/diff.py that runs the C original (ref/, built with the pinned flags) and the port (rust/) side by side on the same inputs and compares their outputs byte for byte. Use generated inputs where you can, and id's shareware Quake 1.06 data and demos where the item needs them: find an official download yourself, pin it in the check's `data:` list (url, sha256, unpack: zip or tar); verifiers fetch it and every step reads it under $SWARM_DATA, and it is never committed here. Anything the check needs to run headless (Xvfb, Mesa llvmpipe, a capture backend) goes into the project image, pinned. Add the check to swarm.yaml, name it in the item's `checks:`, and add a port task for the item whose extra_checks run it. The check must pass on the original against itself and must fail on a port that is missing or wrong; it must not be weaker than the item says. swarm.yaml, scripts/ and ref/ are protected: this is a rules PR and needs the rule-change approvals."
+
 templates:
   parity-list:
     title: "List what the parity list misses ({listed} items listed)"
     kind: list
     points: 5
-    statement: "The coverage check found parts of the reference no parity item covers (the project page lists them under 'Not yet reached by any check'). For each missing function group of a ref/ source file, add a parity item and the check that proves it: extend scripts/checks/gen.py and ref/harness/ (or add the harness for a new file) and rust/src/common/, following the pattern of the existing groups. swarm.yaml is protected: this is a rules PR and needs the higher approval count."
+    statement: "Parity items without a check (gaps) and parts of the reference no item covers keep this project from parity. For a gap, build its check (see the check-* tasks). The coverage check found parts of the reference no parity item covers (the project page lists them under 'Not yet reached by any check'). For each missing function group of a ref/ source file, add a parity item and the check that proves it: extend scripts/checks/gen.py and ref/harness/ (or add the harness for a new file) and rust/src/common/, following the pattern of the existing groups. swarm.yaml is protected: this is a rules PR and needs the higher approval count."
     params:
       listed: {type: integer, minimum: 0, maximum: 2000}
   cover:
