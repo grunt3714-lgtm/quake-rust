@@ -212,6 +212,31 @@ static long va_arg_of (convtype_t t, byte *v)
 	}
 }
 
+/* Where the conversion letter of the spec starting at fmt[k] == '%' is, or
+ * -1 if it is not a counted conversion. Flags, width and precision between
+ * the % and the letter are skipped, as printf does; "%%" is no conversion
+ * and consumes both characters (returned as -2). */
+static int va_spec_end (char *fmt, int flen, int k)
+{
+	int j = k + 1;
+
+	if (j < flen && fmt[j] == '%')
+		return -2;
+	while (j < flen && strchr ("-+ #0", fmt[j]))
+		j++;
+	while (j < flen && fmt[j] >= '0' && fmt[j] <= '9')
+		j++;
+	if (j < flen && fmt[j] == '.')
+	{
+		j++;
+		while (j < flen && fmt[j] >= '0' && fmt[j] <= '9')
+			j++;
+	}
+	if (j < flen && fmt[j] && strchr ("diuoxXcsp", fmt[j]))
+		return j;
+	return -1;
+}
+
 static char *va_call (char *fmt, int flen, convtype_t *types, byte vals[][8])
 {
 	int k, nconv = 0;
@@ -219,11 +244,17 @@ static char *va_call (char *fmt, int flen, convtype_t *types, byte vals[][8])
 	/* count conversions */
 	for (k = 0; k < flen && nconv < VA_MAXCONV; k++)
 	{
-		if (fmt[k] == '%' && k + 1 < flen && fmt[k + 1] != '%'
-			&& strchr ("diuoxXcsp", fmt[k + 1]))
+		if (fmt[k] == '%')
 		{
-			nconv++;
-			k++;
+			int e = va_spec_end (fmt, flen, k);
+
+			if (e == -2)
+				k++;
+			else if (e >= 0)
+			{
+				nconv++;
+				k = e;
+			}
 		}
 	}
 
@@ -252,12 +283,15 @@ static int va_collect (char *fmt, int flen, int firstarg, convtype_t *types, byt
 
 	for (k = 0; k < flen && nconv < VA_MAXCONV; k++)
 	{
-		if (fmt[k] == '%' && k + 1 < flen && fmt[k + 1] != '%'
-			&& strchr ("diuoxXcsp", fmt[k + 1]))
-		{
-			char conv = fmt[k + 1];
+		int e = fmt[k] == '%' ? va_spec_end (fmt, flen, k) : -1;
 
+		if (e == -2)
 			k++;
+		else if (e >= 0)
+		{
+			char conv = fmt[e];
+
+			k = e;
 			if (ai >= nargs + 2)
 				break;
 			if (conv == 's')
