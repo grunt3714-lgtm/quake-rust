@@ -117,10 +117,11 @@ static int decode (const char *s, byte *buf, int max)
 }
 
 #define ARGBUF 8192
-#define MAXARGS 16
+#define MAXARGS 32
 
-static byte argbuf[MAXARGS][ARGBUF];
-static int arglens[MAXARGS];
+/* hex args live at argbuf[2..], so the arrays are two longer */
+static byte argbuf[MAXARGS + 2][ARGBUF];
+static int arglens[MAXARGS + 2];
 static int nargs;
 
 static char group_buf[64], op_buf[64];
