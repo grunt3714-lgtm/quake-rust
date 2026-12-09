@@ -198,15 +198,18 @@ static char work[4][ARGBUF];
 /* All arguments are passed as long: on the pinned x86-64 SysV ABI every
  * integer vararg slot is 64-bit and va_arg(int)/va_arg(char) read the low
  * bits, so one uniform type keeps this well-typed. Float conversions are
- * not generated (their doubles ride XMM slots, not these). */
+ * not generated (their doubles ride XMM slots, not these). String args
+ * ride as pointers to their NUL-terminated argbuf entry (decode() ends it
+ * with a 0) so the full string reaches vsprintf; copying into a fixed
+ * slot would truncate it and let %s read into the next slot. */
 
 typedef enum { CT_INT, CT_STR, CT_CHAR } convtype_t;
 
-static long va_arg_of (convtype_t t, byte *v)
+static long va_arg_of (convtype_t t, byte *v, const byte *s)
 {
 	switch (t)
 	{
-		case CT_STR: return (long)(intptr_t)(char *)v;
+		case CT_STR: return (long)(intptr_t)s;
 		case CT_CHAR: return (long)(int)(char)v[0];
 		default: return (long)(int)(v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24));
 	}
@@ -237,7 +240,7 @@ static int va_spec_end (char *fmt, int flen, int k)
 	return -1;
 }
 
-static char *va_call (char *fmt, int flen, convtype_t *types, byte vals[][8])
+static char *va_call (char *fmt, int flen, convtype_t *types, byte vals[][8], byte *strs[])
 {
 	int k, nconv = 0;
 
@@ -258,7 +261,7 @@ static char *va_call (char *fmt, int flen, convtype_t *types, byte vals[][8])
 		}
 	}
 
-	#define ARG(i) va_arg_of (types[i], vals[i])
+	#define ARG(i) va_arg_of (types[i], vals[i], strs[i])
 
 	switch (nconv)
 	{
@@ -277,7 +280,7 @@ static char *va_call (char *fmt, int flen, convtype_t *types, byte vals[][8])
 
 /* parse the format, pairing conversions with the arguments that follow
    the format argument; returns the number of conversions used */
-static int va_collect (char *fmt, int flen, int firstarg, convtype_t *types, byte vals[][8])
+static int va_collect (char *fmt, int flen, int firstarg, convtype_t *types, byte vals[][8], byte *strs[])
 {
 	int k, nconv = 0, ai = firstarg;
 
@@ -295,13 +298,21 @@ static int va_collect (char *fmt, int flen, int firstarg, convtype_t *types, byt
 			if (ai >= nargs + 2)
 				break;
 			if (conv == 's')
+			{
 				types[nconv] = CT_STR;
-			else if (conv == 'c')
-				types[nconv] = CT_CHAR;
+				/* the full NUL-terminated argbuf entry, not an 8-byte copy:
+				   a copy would truncate and %s would read into the next slot */
+				strs[nconv] = argbuf[ai];
+			}
 			else
-				types[nconv] = CT_INT;
-			memset (vals[nconv], 0, 8);
-			memcpy (vals[nconv], argbuf[ai], arglens[ai] < 8 ? arglens[ai] : 8);
+			{
+				if (conv == 'c')
+					types[nconv] = CT_CHAR;
+				else
+					types[nconv] = CT_INT;
+				memset (vals[nconv], 0, 8);
+				memcpy (vals[nconv], argbuf[ai], arglens[ai] < 8 ? arglens[ai] : 8);
+			}
 			nconv++;
 			ai++;
 		}
@@ -553,6 +564,12 @@ int main (void)
 
 				memcpy (work[0], argbuf[2], len);
 				work[0][len] = 0;
+				/* An unterminated quoted string makes COM_Parse return one
+				   byte past the NUL; the next call must see end of input,
+				   not stale bytes from an earlier case (the Rust port's
+				   data ends at the NUL and stops there). */
+				if (len + 1 < ARGBUF)
+					work[0][len + 1] = 0;
 				data = work[0];
 				while (1)
 				{
@@ -570,13 +587,14 @@ int main (void)
 			{
 				convtype_t types[VA_MAXCONV];
 				byte vals[VA_MAXCONV][8];
+				byte *strs[VA_MAXCONV];
 				int flen = arglens[2];
 				char *res;
 
 				memcpy (work[0], argbuf[2], flen);
 				work[0][flen] = 0;
-				va_collect (work[0], flen, 3, types, vals);
-				res = va_call (work[0], flen, types, vals);
+				va_collect (work[0], flen, 3, types, vals, strs);
+				res = va_call (work[0], flen, types, vals, strs);
 				phex (res, strlen (res) + 1);
 			}
 			else if (!strcmp (op, "skippath"))

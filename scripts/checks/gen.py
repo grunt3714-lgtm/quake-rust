@@ -222,7 +222,13 @@ def gen_parse(r: random.Random, n: int):
                     args.append(struct.pack("<i", r.randrange(-2**31, 2**31)))
                 fmt += ("%" + width + kind).encode()
                 if r.random() < 0.5:
-                    fmt += rnd_text(r, 0, 6)
+                    # '%' is filtered out of the filler: a '%' in random
+                    # text creates a conversion spec neither side generated
+                    # and glibc handles inconsistently (it returns -1 for
+                    # some and emits them literally for others, depending on
+                    # context), so the two sides could never agree. Every
+                    # generated spec itself is unaffected.
+                    fmt += rnd_text(r, 0, 6).replace(b"%", b"x")
             if r.random() < 0.3:
                 fmt += b"%%"
             lines.append("parse va " + " ".join([tok(bytes(fmt))] + [tok(a) for a in args]))
