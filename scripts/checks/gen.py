@@ -10,6 +10,7 @@ is written as "-" (a token of its own), so no argument can vanish from the
 line and shift the ones after it.
 """
 import math
+import math
 import random
 import struct
 import sys
@@ -458,11 +459,161 @@ def gen_sound(r: random.Random, n: int, pak_sounds: list):
     return lines
 
 
+# ------------------------------------------------------------------
+# engine:mathlib
+#
+# Floats travel as four little-endian bytes, so the interesting bit
+# patterns are generated on purpose: ordinary magnitudes, both signed
+# zeros, denormals, wide exponents, and random finite bit patterns.
+# The generator never emits infinities or NaNs, though:
+# gcc and rustc/LLVM pick different operand orders for addss/subss/
+# mulss when BOTH operands are NaN (which NaN payload survives), and
+# they fold invalid operations (inf*0, inf-inf) to different constant
+# NaNs at compile time -- compiler codegen differences a faithful port
+# cannot control. With finite inputs every generated expression has a
+# determinate answer on both sides: the only NaNs that can arise are
+# the single-operand kind (inf-inf from overflow, 0*inf), whose payload
+# is the hardware default QNaN on both compilers, and operations with
+# one NaN operand are order-independent. The ops with contract limits
+# (anglemod, qlog2, gcd, floordivmod, boxplaneside signbits) draw from
+# restricted pools -- see the harness header for the full list.
+
+
+def rnd_f32(r: random.Random) -> bytes:
+    kind = r.randrange(9)
+    if kind == 0:
+        v = 0.0
+    elif kind == 1:
+        v = -0.0
+    elif kind == 2:
+        v = r.uniform(-1e6, 1e6)
+    elif kind == 3:
+        # wide exponents, including denormals at the bottom end and
+        # values large enough to overflow a product to infinity
+        # (exponent capped at 126 so the value itself packs into f32)
+        v = math.ldexp(r.random(), r.randrange(-50, 127))
+    elif kind == 4:
+        v = r.choice([1.0, -1.0, 0.5, -0.5, 2.0, -2.0,
+                      3.14159265358979, -3.14159265358979])
+    elif kind == 5:
+        v = r.uniform(-1e30, 1e30)
+    elif kind == 6:
+        v = r.uniform(-1e38, 1e38)
+    else:
+        while True:
+            bits = r.randrange(1 << 32)
+            if bits & 0x7F800000 != 0x7F800000:  # finite patterns only
+                break
+        v = struct.unpack("<f", struct.pack("<I", bits))[0]
+    return struct.pack("<f", v)
+
+
+def rnd_vec(r: random.Random) -> bytes:
+    return rnd_f32(r) + rnd_f32(r) + rnd_f32(r)
+
+
+def gen_mathlib(r: random.Random, n: int):
+    lines = []
+    for _ in range(n):
+        op = r.choice([
+            "projectpoint", "perpendicular", "rotatepoint", "anglemod",
+            "boxplaneside", "anglevectors", "vectorcompare", "vectorma",
+            "dotproduct", "vectorsubtract", "vectoradd", "vectorcopy",
+            "crossproduct", "length", "vectornormalize", "vectorinverse",
+            "vectorscale", "qlog2", "rconcatrots", "rconcattrans",
+            "floordivmod", "gcd", "invert24to16",
+        ])
+        if op == "projectpoint":
+            lines.append(f"mathlib projectpoint {tok(rnd_vec(r))} {tok(rnd_vec(r))}")
+        elif op == "perpendicular":
+            lines.append(f"mathlib perpendicular {tok(rnd_vec(r))}")
+        elif op == "rotatepoint":
+            lines.append(
+                f"mathlib rotatepoint {tok(rnd_vec(r))} {tok(rnd_vec(r))} "
+                f"{tok(rnd_f32(r))}")
+        elif op == "anglemod":
+            # (int)(a * (65536/360.0)) must stay inside 32 bits, and the
+            # C cast of NaN is undefined: no NaNs, magnitudes <= 1e7
+            a = r.choice([
+                r.uniform(-1e7, 1e7), r.uniform(-1e7, 1e7),
+                r.uniform(-1000.0, 1000.0),
+                r.choice([0.0, -0.0, 359.9, -359.9, 360.0, -360.0, 720.0,
+                          1e-7, -1e-7, 1e7, -1e7]),
+            ])
+            lines.append(f"mathlib anglemod {tok(struct.pack('<f', a))}")
+        elif op == "boxplaneside":
+            # signbits 0..7 only: 8..255 call BOPS_Error -> Sys_Error
+            lines.append(
+                f"mathlib boxplaneside {tok(rnd_vec(r))} {tok(rnd_vec(r))} "
+                f"{tok(rnd_vec(r))} {tok(rnd_f32(r))} "
+                f"{tok(bytes([r.randrange(8)]))}")
+        elif op == "anglevectors":
+            lines.append(f"mathlib anglevectors {tok(rnd_vec(r))}")
+        elif op == "vectorcompare":
+            lines.append(f"mathlib vectorcompare {tok(rnd_vec(r))} {tok(rnd_vec(r))}")
+        elif op == "vectorma":
+            lines.append(
+                f"mathlib vectorma {tok(rnd_vec(r))} {tok(rnd_f32(r))} "
+                f"{tok(rnd_vec(r))}")
+        elif op == "dotproduct":
+            lines.append(f"mathlib dotproduct {tok(rnd_vec(r))} {tok(rnd_vec(r))}")
+        elif op == "vectorsubtract":
+            lines.append(f"mathlib vectorsubtract {tok(rnd_vec(r))} {tok(rnd_vec(r))}")
+        elif op == "vectoradd":
+            lines.append(f"mathlib vectoradd {tok(rnd_vec(r))} {tok(rnd_vec(r))}")
+        elif op == "vectorcopy":
+            lines.append(f"mathlib vectorcopy {tok(rnd_vec(r))}")
+        elif op == "crossproduct":
+            lines.append(f"mathlib crossproduct {tok(rnd_vec(r))} {tok(rnd_vec(r))}")
+        elif op == "length":
+            lines.append(f"mathlib length {tok(rnd_vec(r))}")
+        elif op == "vectornormalize":
+            lines.append(f"mathlib vectornormalize {tok(rnd_vec(r))}")
+        elif op == "vectorinverse":
+            lines.append(f"mathlib vectorinverse {tok(rnd_vec(r))}")
+        elif op == "vectorscale":
+            lines.append(f"mathlib vectorscale {tok(rnd_vec(r))} {tok(rnd_f32(r))}")
+        elif op == "qlog2":
+            # negatives loop forever in the C original (val >>= 1 stays
+            # negative): non-negative values only
+            lines.append(f"mathlib qlog2 {tok(struct.pack('<i', r.randrange(0, 1 << 31)))}")
+        elif op == "rconcatrots":
+            m1 = b"".join(rnd_f32(r) for _ in range(9))
+            m2 = b"".join(rnd_f32(r) for _ in range(9))
+            lines.append(f"mathlib rconcatrots {tok(m1)} {tok(m2)}")
+        elif op == "rconcattrans":
+            m1 = b"".join(rnd_f32(r) for _ in range(12))
+            m2 = b"".join(rnd_f32(r) for _ in range(12))
+            lines.append(f"mathlib rconcattrans {tok(m1)} {tok(m2)}")
+        elif op == "floordivmod":
+            # denominators > 0 (<= 0 is a Sys_Error contract violation);
+            # quotients kept well inside 32 bits
+            numer = r.choice([float(r.randrange(-10**6, 10**6)),
+                              r.uniform(-1e6, 1e6)])
+            denom = r.choice([float(r.randrange(1, 10**6)),
+                              r.uniform(0.5, 1e6)])
+            lines.append(
+                f"mathlib floordivmod {tok(struct.pack('<d', numer))} "
+                f"{tok(struct.pack('<d', denom))}")
+        elif op == "gcd":
+            # mixed signs can recurse forever (GCD(-3, 2) loops): both
+            # non-negative
+            lines.append(
+                f"mathlib gcd {tok(struct.pack('<i', r.randrange(0, 1 << 31)))} "
+                f"{tok(struct.pack('<i', r.randrange(0, 1 << 31)))}")
+        else:  # invert24to16
+            # fixed16_t is int: every value is fine (val < 256 returns
+            # 0xFFFFFFFF; the divide path stays inside 24 bits)
+            lines.append(f"mathlib invert24to16 {tok(struct.pack('<i', r.randrange(-2**31, 2**31)))}")
+    return lines
+
+
 GENERATORS = {
     "strings": gen_strings,
     "byteorder": gen_byteorder,
     "msg": gen_msg,
     "parse": gen_parse,
+    "mathlib": gen_mathlib,
 }
 
 

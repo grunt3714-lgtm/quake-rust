@@ -10,7 +10,7 @@
 
 use std::io::{Read, Write};
 
-use quake_rust::common::{byteorder, msg, parse, strings};
+use quake_rust::common::{byteorder, mathlib, msg, parse, strings};
 
 const MAX_MSGLEN: usize = 8000;
 
@@ -58,6 +58,56 @@ fn unhex(s: &[u8]) -> Vec<u8> {
 
 fn u16(b: &[u8]) -> usize {
     (b[0] as u16 | (b[1] as u16) << 8) as usize
+}
+
+fn i32le(b: &[u8]) -> i32 {
+    i32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn f32le(b: &[u8]) -> f32 {
+    f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn f64le(b: &[u8]) -> f64 {
+    f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+fn vec3(b: &[u8]) -> [f32; 3] {
+    [f32le(&b[0..4]), f32le(&b[4..8]), f32le(&b[8..12])]
+}
+
+fn mat3(b: &[u8]) -> [[f32; 3]; 3] {
+    [vec3(&b[0..12]), vec3(&b[12..24]), vec3(&b[24..36])]
+}
+
+fn mat34(b: &[u8]) -> [[f32; 4]; 3] {
+    [
+        [f32le(&b[0..4]), f32le(&b[4..8]), f32le(&b[8..12]), f32le(&b[12..16])],
+        [f32le(&b[16..20]), f32le(&b[20..24]), f32le(&b[24..28]), f32le(&b[28..32])],
+        [f32le(&b[32..36]), f32le(&b[36..40]), f32le(&b[40..44]), f32le(&b[44..48])],
+    ]
+}
+
+fn phex_f32(out: &mut Vec<u8>, v: &[f32]) {
+    for x in v {
+        phex(out, &x.to_bits().to_le_bytes());
+    }
+}
+
+fn phex_vec(out: &mut Vec<u8>, v: &[f32; 3]) {
+    phex_f32(out, v);
+}
+
+fn phex_mat3(out: &mut Vec<u8>, m: &[[f32; 3]; 3]) {
+    for row in m {
+        phex_vec(out, row);
+    }
+}
+
+fn phex_mat34(out: &mut Vec<u8>, m: &[[f32; 4]; 3]) {
+    for row in m {
+        phex_f32(out, row);
+    }
 }
 
 fn main() {
@@ -337,6 +387,106 @@ fn main() {
                 parse::com_default_extension(&mut path, &args[1]);
                 phex(&mut h.out, &path);
                 h.out.extend_from_slice(b"00");
+            }
+            // ------------------------------------------------------------
+            ("mathlib", "projectpoint") => {
+                let dst = mathlib::project_point_on_plane(&vec3(&args[0]), &vec3(&args[1]));
+                phex_vec(&mut h.out, &dst);
+            }
+            ("mathlib", "perpendicular") => {
+                let dst = mathlib::perpendicular_vector(&vec3(&args[0]));
+                phex_vec(&mut h.out, &dst);
+            }
+            ("mathlib", "rotatepoint") => {
+                let dst = mathlib::rotate_point_around_vector(
+                    &vec3(&args[0]),
+                    &vec3(&args[1]),
+                    f32le(&args[2]),
+                );
+                phex_vec(&mut h.out, &dst);
+            }
+            ("mathlib", "anglemod") => {
+                out_f(&mut h.out, mathlib::anglemod(f32le(&args[0])));
+            }
+            ("mathlib", "boxplaneside") => {
+                let sides = mathlib::box_on_plane_side(
+                    &vec3(&args[0]),
+                    &vec3(&args[1]),
+                    &vec3(&args[2]),
+                    f32le(&args[3]),
+                    args[4][0],
+                );
+                out_i(&mut h.out, sides);
+            }
+            ("mathlib", "anglevectors") => {
+                let (forward, right, up) = mathlib::angle_vectors(&vec3(&args[0]));
+                phex_vec(&mut h.out, &forward);
+                phex_vec(&mut h.out, &right);
+                phex_vec(&mut h.out, &up);
+            }
+            ("mathlib", "vectorcompare") => {
+                out_i(&mut h.out, mathlib::vector_compare(&vec3(&args[0]), &vec3(&args[1])));
+            }
+            ("mathlib", "vectorma") => {
+                let vecc = mathlib::vector_ma(&vec3(&args[0]), f32le(&args[1]), &vec3(&args[2]));
+                phex_vec(&mut h.out, &vecc);
+            }
+            ("mathlib", "dotproduct") => {
+                out_f(&mut h.out, mathlib::dot_product(&vec3(&args[0]), &vec3(&args[1])));
+            }
+            ("mathlib", "vectorsubtract") => {
+                let out = mathlib::vector_subtract(&vec3(&args[0]), &vec3(&args[1]));
+                phex_vec(&mut h.out, &out);
+            }
+            ("mathlib", "vectoradd") => {
+                let out = mathlib::vector_add(&vec3(&args[0]), &vec3(&args[1]));
+                phex_vec(&mut h.out, &out);
+            }
+            ("mathlib", "vectorcopy") => {
+                let out = mathlib::vector_copy(&vec3(&args[0]));
+                phex_vec(&mut h.out, &out);
+            }
+            ("mathlib", "crossproduct") => {
+                let cross = mathlib::cross_product(&vec3(&args[0]), &vec3(&args[1]));
+                phex_vec(&mut h.out, &cross);
+            }
+            ("mathlib", "length") => {
+                out_f(&mut h.out, mathlib::length(&vec3(&args[0])));
+            }
+            ("mathlib", "vectornormalize") => {
+                let (len, v) = mathlib::vector_normalize(&vec3(&args[0]));
+                out_f(&mut h.out, len);
+                phex_vec(&mut h.out, &v);
+            }
+            ("mathlib", "vectorinverse") => {
+                let out = mathlib::vector_inverse(&vec3(&args[0]));
+                phex_vec(&mut h.out, &out);
+            }
+            ("mathlib", "vectorscale") => {
+                let out = mathlib::vector_scale(&vec3(&args[0]), f32le(&args[1]));
+                phex_vec(&mut h.out, &out);
+            }
+            ("mathlib", "qlog2") => {
+                out_i(&mut h.out, mathlib::q_log2(i32le(&args[0])));
+            }
+            ("mathlib", "rconcatrots") => {
+                let out = mathlib::r_concat_rotations(&mat3(&args[0]), &mat3(&args[1]));
+                phex_mat3(&mut h.out, &out);
+            }
+            ("mathlib", "rconcattrans") => {
+                let out = mathlib::r_concat_transforms(&mat34(&args[0]), &mat34(&args[1]));
+                phex_mat34(&mut h.out, &out);
+            }
+            ("mathlib", "floordivmod") => {
+                let (q, r) = mathlib::floor_div_mod(f64le(&args[0]), f64le(&args[1]));
+                out_i(&mut h.out, q);
+                out_i(&mut h.out, r);
+            }
+            ("mathlib", "gcd") => {
+                out_i(&mut h.out, mathlib::greatest_common_divisor(i32le(&args[0]), i32le(&args[1])));
+            }
+            ("mathlib", "invert24to16") => {
+                out_i(&mut h.out, mathlib::invert24_to16(i32le(&args[0])));
             }
             _ => panic!("unknown case {} {}", group, op),
         }
