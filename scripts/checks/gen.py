@@ -9,6 +9,7 @@ One line per case; all arguments are hex-encoded bytes. An empty argument
 is written as "-" (a token of its own), so no argument can vanish from the
 line and shift the ones after it.
 """
+import math
 import random
 import struct
 import sys
@@ -317,6 +318,143 @@ def gen_models(r: random.Random, n: int, names: list, small: list, lumps: list):
             lump = r.choice(lumps)
             name = lump if r.random() < 0.5 else lump.upper()
             lines.append(f"models lookup {b'gfx.wad'.hex()} {name.hex()}")
+    return lines
+
+
+# ---------------------------------------------------------------- sound
+
+SOUND_SPEEDS = [11025, 22050, 44100]
+SOUND_SAMPLES = [1024, 2048, 4096]
+SOUND_DIRS = ["misc", "weapons", "items", "player", "ambience", "zombie", "knight"]
+
+
+def f32(x: float) -> str:
+    """a float as the 8 hex digits of its IEEE bit pattern (the harness's form)"""
+    return f"{struct.unpack('<I', struct.pack('<f', x))[0]:08x}"
+
+
+def riff_chunk(cid: bytes, payload: bytes) -> bytes:
+    pad = b"\0" if len(payload) % 2 else b""
+    return cid + struct.pack("<I", len(payload)) + payload + pad
+
+
+def wav_bytes(r: random.Random, rate: int, width: int, channels: int, nsamp: int, loop=None) -> bytes:
+    """A well-formed RIFF/WAVE file: fmt, optional cue + LIST(mark) loop
+    chunks, data. loop = (loopstart, looplen) in frames, or None."""
+    frames = nsamp * channels
+    if width == 1:
+        data = bytes(r.randrange(256) for _ in range(frames))
+    else:
+        data = b"".join(struct.pack("<h", r.randrange(-32768, 32768)) for _ in range(frames))
+    fmt = struct.pack("<HHIIHH", 1, channels, rate, rate * channels * width, channels * width, width * 8)
+    body = riff_chunk(b"fmt ", fmt)
+    if loop is not None:
+        loopstart, looplen = loop
+        # cue: count, then one point; its sample offset (+32 from the chunk) is the loop start
+        cue = struct.pack("<I", 1) + struct.pack("<IIIIII", 0, 0, struct.unpack("<I", b"data")[0], 0, 0, loopstart)
+        body += riff_chunk(b"cue ", cue)
+        # LIST: "adtl", 12 filler bytes, the loop length at +24, "mark" at +28
+        lst = b"adtl" + bytes(12) + struct.pack("<I", looplen) + b"mark"
+        body += riff_chunk(b"LIST", lst)
+    body += riff_chunk(b"data", data)
+    return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WAVE" + body
+
+
+def listener(r: random.Random) -> list:
+    """the listener: origin, forward, right, up (12 floats)"""
+    th = r.uniform(0.0, 6.283)
+    c, s_ = math.cos(th), math.sin(th)
+    return [r.uniform(-400.0, 400.0), r.uniform(-400.0, 400.0), r.uniform(-64.0, 64.0),
+            c, s_, 0.0, s_, -c, 0.0, 0.0, 0.0, 1.0]
+
+
+def gen_sound(r: random.Random, n: int, pak_sounds: list):
+    """sound cases: a device (speed, bits, channels, buffer size), sounds
+    (generated WAVs, some looped, some stereo or missing, plus id's own
+    sound/*.wav from the pak), and a script of starts, static and local
+    sounds, stops, listener updates, DMA positions and dumps.
+    pak_sounds: [(name, wav bytes)] from the shareware pak."""
+    lines = []
+    for _ in range(n):
+        ops = [f"seed {r.randrange(1, 1 << 31)}"]
+        if r.random() < 0.5:
+            ops.append(f"set volume {f32(r.choice([0.7, 1.0, r.uniform(0.0, 1.5)]))}")
+        if r.random() < 0.3:
+            ops.append(f"set _snd_mixahead {f32(r.uniform(0.01, 0.25))}")
+        if r.random() < 0.3:
+            ops.append(f"set precache {f32(float(r.randrange(2)))}")
+        if r.random() < 0.2:
+            ops.append(f"set loadas8bit {f32(float(r.randrange(2)))}")
+        if r.random() < 0.05:
+            ops.append(f"set nosound {f32(1.0)}")
+        speed = r.choice(SOUND_SPEEDS)
+        bits = r.choice([8, 16])
+        channels = r.choice([1, 1, 1, 2])
+        samples = r.choice(SOUND_SAMPLES)
+
+        sounds = []
+        for _ in range(r.randrange(1, 5)):
+            name = f"{r.choice(SOUND_DIRS)}/s{r.randrange(10**6)}.wav"
+            rate = r.choice([speed, speed, speed // 2, speed * 2, 8000, 16000, 11025, 44100])
+            width = r.choice([1, 2])
+            nsamp = r.randrange(64, 3000)
+            loop = None
+            if r.random() < 0.4:
+                loopstart = r.randrange(0, nsamp // 4 + 1)
+                loop = (loopstart, r.randrange(1, nsamp - loopstart + 1))
+            chans = 2 if r.random() < 0.1 else 1
+            wav = wav_bytes(r, rate, width, chans, nsamp, loop)
+            sounds.append((name, wav if r.random() < 0.95 else None))
+        for name, wav in r.sample(pak_sounds, min(len(pak_sounds), r.randrange(0, 3))):
+            sounds.append((name, wav))
+        names = [name for name, _ in sounds]
+        for name, wav in sounds:
+            body = "-" if wav is None else wav.hex()
+            ops.append(f"sfx {name.encode().hex()} {body}")
+        ops.append(f"cfg {speed} {bits} {channels} {samples}")
+
+        pos = 0
+        for _ in range(r.randrange(3, 14)):
+            k = r.random()
+            ent = r.randrange(0, 6)
+            name = r.choice(names).encode().hex()
+            origin = " ".join(f32(r.uniform(-400.0, 400.0)) for _ in range(3))
+            vol = f32(r.choice([1.0, 0.0, r.uniform(0.0, 1.5)]))
+            att = f32(float(r.choice([0, 1, 2, 3])))
+            if k < 0.30:
+                ops.append(f"start {ent} {r.choice([-1, 0, 1, 2, 3])} {name} {origin} {vol} {att}")
+            elif k < 0.40:
+                ops.append(f"static {name} {origin} {vol} {att}")
+            elif k < 0.45:
+                ops.append(f"local {name}")
+            elif k < 0.50:
+                ops.append(f"stop {ent} {r.choice([-1, 0, 1, 2, 3])}")
+            elif k < 0.53:
+                ops.append(f"stopall {r.randrange(2)}")
+            elif k < 0.55:
+                ops.append("clear")
+            elif k < 0.58:
+                ops.append(f"viewentity {r.randrange(0, 6)}")
+            elif k < 0.60:
+                ops.append(f"block {r.randrange(2) if r.random() < 0.3 else 0}")
+            elif k < 0.63:
+                ops.append(f"precache {name}")
+            elif k < 0.75:
+                pos = (pos + r.randrange(0, samples // 2)) % samples
+                ops.append(f"pos {pos}")
+            elif k < 0.90:
+                ops.append("update " + " ".join(f32(v) for v in listener(r)))
+            elif k < 0.93:
+                ops.append("extra")
+            else:
+                ops.append("dump")
+        # the mix: the DMA moves on, the listener is placed, and the output is dumped
+        for _ in range(r.randrange(1, 3)):
+            pos = (pos + r.randrange(samples // 4, samples)) % samples
+            ops.append(f"pos {pos}")
+            ops.append("update " + " ".join(f32(v) for v in listener(r)))
+            ops.append("dump")
+        lines.append("sound " + " ; ".join(ops))
     return lines
 
 

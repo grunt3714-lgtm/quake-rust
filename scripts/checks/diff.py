@@ -13,6 +13,12 @@ Prints TAP.
   diff.py filesystem --reference-as-port
                                 the original run against itself: must pass
 
+The sound group (sound:scripted) runs the sound system (ref/snd_dma.c, snd_mix.c,
+snd_mem.c) on generated scripts of starts, static and local sounds, listener
+updates and DMA positions, on generated WAVs and on id's own sound/*.wav from
+the shareware pak0.pak (the board fetches it; see the check's data pin). It
+compares the mixed PCM and the channel state after every dump, byte for byte.
+
 The models group (engine:models) checks the loaders of ref/model.c and ref/wad.c
 on every BSP map, alias model and sprite of the shareware pak0.pak, and on
 gfx.wad, plus generated loads, near misses and lookups.
@@ -38,7 +44,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "scripts", "checks"))
 import gen  # noqa: E402
 
-GROUPS = ["strings", "byteorder", "msg", "parse", "filesystem", "models"]
+GROUPS = ["strings", "byteorder", "msg", "parse", "filesystem", "models", "sound"]
 DOMAIN_FILES = ["ref/common.c", "ref/crc.c"]
 HARNESS_FILES = ["ref/harness/common_harness.c", "ref/harness/stubs.c"]
 CC_FLAGS = ["-O2", "-w", "-ffp-contract=off", "-I", "ref", "-I", "ref/harness"]
@@ -52,6 +58,13 @@ MODELS_HARNESS = ["ref/harness/models_harness.c", "ref/harness/models_stubs.c"]
 # where each group's port lives; a group with no file there is not ported
 PORT_FILES = {g: f"rust/src/common/{g}.rs" for g in GROUPS}
 PORT_FILES["models"] = "rust/src/engine/models.rs"
+PORT_FILES["sound"] = "rust/src/engine/sound.rs"
+
+# the sound group links the sound system with its own platform (sound_stubs.c:
+# virtual files, a DMA buffer in memory); the common code is the original's
+SOUND_FILES = ["ref/common.c", "ref/crc.c", "ref/mathlib.c", "ref/snd_dma.c",
+               "ref/snd_mix.c", "ref/snd_mem.c"]
+SOUND_HARNESS = ["ref/harness/sound_harness.c", "ref/harness/sound_stubs.c"]
 
 # id Software's shareware pak0.pak (from quake106 shareware, ID1/PAK0.PAK)
 PAK0_SHA256 = "35a9c55e5e5a284a159ad2a62e0e8def23d829561fe2f54eb402dbc0a9a946af"
@@ -247,10 +260,45 @@ def models_cases(seed: int, n: int):
     return "\n".join(lines) + "\n", None
 
 
+def build_sound_ref(build_dir: str) -> str:
+    h = hashlib.sha256()
+    for f in SOUND_FILES + SOUND_HARNESS:
+        with open(os.path.join(ROOT, f), "rb") as fh:
+            h.update(fh.read())
+    h.update(" ".join(CC_FLAGS).encode())
+    tag = "sound_ref_" + h.hexdigest()[:16]
+    path = os.path.join(build_dir, tag)
+    if not os.path.exists(path):
+        cmd = ["gcc", *CC_FLAGS] + SOUND_FILES + SOUND_HARNESS + ["-lm", "-o", path]
+        subprocess.run(cmd, cwd=ROOT, check=True)
+    return path
+
+
+def pak_sounds(pak: str) -> list:
+    """(name, wav bytes) for every sound/*.wav in the pak, in directory order;
+    the name is relative to sound/ (the loader adds that prefix)."""
+    out = []
+    for name, pos, size in pak_entries(pak):
+        if name.startswith(b"sound/") and name.endswith(b".wav"):
+            out.append((name[len(b"sound/"):].decode("ascii"), read_entry(pak, pos, size)))
+    return out
+
+
+def sound_cases(seed: int, n: int):
+    """sound cases from gen.gen_sound, with id's pak sounds as data.
+    Returns (cases, None) or (None, why)."""
+    pak = find_pak0()
+    if pak is None:
+        return None, (f"id's shareware pak0.pak (sha256 {PAK0_SHA256}) not found under "
+                      "$SWARM_DATA (the board fetches it; see the check's data pin)")
+    lines = gen.gen_sound(random.Random(seed), n, pak_sounds(pak))
+    return "\n".join(lines) + "\n", None
+
+
 def check_group(group: str, seed: int, n: int, show: int, require: bool, num: int,
                 ref_as_port: bool = False) -> bool:
     """Returns True when the group passes (or is a skip that counts)."""
-    label = f"engine:{group}" if group == "models" else f"common:{group}"
+    label = {"models": "engine:models", "sound": "sound:scripted"}.get(group, f"common:{group}")
     if not ported(group) and not ref_as_port:
         if require:
             print(f"not ok {num} - {label} # group not ported yet (todo! or no file in {PORT_FILES[group]})")
@@ -268,12 +316,22 @@ def check_group(group: str, seed: int, n: int, show: int, require: bool, num: in
         if cases is None:
             print(f"not ok {num} - {label} # {why}")
             return False
+    elif group == "sound":
+        cases, why = sound_cases(seed, n)
+        if cases is None:
+            print(f"not ok {num} - {label} # {why}")
+            return False
     else:
         cases = "\n".join(gen.generate("common", group, seed, n)) + "\n"
 
     build_dir = os.path.join(ROOT, "build")
     os.makedirs(build_dir, exist_ok=True)
-    ref = build_models_ref(build_dir) if group == "models" else build_ref(build_dir)
+    if group == "models":
+        ref = build_models_ref(build_dir)
+    elif group == "sound":
+        ref = build_sound_ref(build_dir)
+    else:
+        ref = build_ref(build_dir)
     port = ref if ref_as_port else build_port(build_dir)
     mode = " (reference as port)" if ref_as_port else ""
 
