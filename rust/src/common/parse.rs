@@ -22,52 +22,386 @@ pub enum VaArg {
     Char(u8),
 }
 
+/// Byte `i` of `d` as the C code sees it: a NUL past either end (the
+/// original reads the string's terminator, or, before the start, a NUL
+/// in the neighbouring static data).
+fn at(d: &[u8], i: isize) -> u8 {
+    if i < 0 || i as usize >= d.len() {
+        0
+    } else {
+        d[i as usize]
+    }
+}
+
+/// `d` up to (excluding) its first NUL: the C string it holds.
+fn cstr(d: &[u8]) -> &[u8] {
+    match d.iter().position(|&b| b == 0) {
+        Some(n) => &d[..n],
+        None => d,
+    }
+}
+
+fn is_single(c: u8) -> bool {
+    matches!(c, b'{' | b'}' | b')' | b'(' | b'\'' | b':')
+}
+
 /// COM_Parse: parse the next token from `data` at `*pos`. On success
 /// writes the token (without NUL) into `token` and advances `*pos` to
 /// where the original would return; returns false at end of input.
 pub fn com_parse(data: &[u8], pos: &mut usize, token: &mut Vec<u8>) -> bool {
-    let _ = (data, pos, token);
-    todo!("port COM_Parse")
+    token.clear();
+    let mut p = *pos as isize;
+    // skip whitespace and // comments; `char` is signed, so bytes >= 0x80
+    // are <= ' ' too
+    let mut c;
+    loop {
+        loop {
+            c = at(data, p);
+            if (c as i8) > b' ' as i8 {
+                break;
+            }
+            if c == 0 {
+                return false;
+            }
+            p += 1;
+        }
+        if c == b'/' && at(data, p + 1) == b'/' {
+            while at(data, p) != 0 && at(data, p) != b'\n' {
+                p += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    // quoted string
+    if c == b'"' {
+        p += 1;
+        loop {
+            c = at(data, p);
+            p += 1;
+            if c == b'"' || c == 0 {
+                *pos = p as usize;
+                return true;
+            }
+            token.push(c);
+        }
+    }
+    // single characters
+    if is_single(c) {
+        token.push(c);
+        *pos = (p + 1) as usize;
+        return true;
+    }
+    // a regular word
+    loop {
+        token.push(c);
+        p += 1;
+        c = at(data, p);
+        if is_single(c) || (c as i8) <= 32 {
+            break;
+        }
+    }
+    *pos = p as usize;
+    true
+}
+
+struct Spec {
+    minus: bool,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    zero: bool,
+    width: usize,
+    prec: Option<usize>,
+}
+
+fn pad(out: &mut Vec<u8>, sp: &Spec, prefix: &[u8], body: &[u8], zero_ok: bool) {
+    let len = prefix.len() + body.len();
+    let fill = sp.width.saturating_sub(len);
+    if sp.minus {
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(body);
+        out.resize(out.len() + fill, b' ');
+    } else if sp.zero && zero_ok {
+        out.extend_from_slice(prefix);
+        out.resize(out.len() + fill, b'0');
+        out.extend_from_slice(body);
+    } else {
+        out.resize(out.len() + fill, b' ');
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(body);
+    }
+}
+
+fn digits(mut v: u64, base: u64, upper: bool) -> Vec<u8> {
+    let tab: &[u8] = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
+    let mut d = Vec::new();
+    while v != 0 {
+        d.push(tab[(v % base) as usize]);
+        v /= base;
+    }
+    d.reverse();
+    d
 }
 
 /// va(): format `fmt` with `args` and return the bytes that would be
 /// printed (without the NUL). Truncation at 1023 bytes follows the
-/// original's static buffer.
+/// original's static buffer. Like the C string it is, the result ends
+/// at the first NUL (a `%c` of 0 cuts it short).
+///
+/// Integer conversions (`d i u o x X p`), `c`, `s` and `%%` are
+/// implemented with glibc's flags (`- + space # 0`), width, precision and
+/// `*`; the `h`/`hh`/`l`/`ll`/`z`/`j`/`t` length modifiers are accepted.
+/// A conversion glibc does not know is printed verbatim. Floating-point
+/// conversions need a double argument, which `VaArg` cannot carry.
 pub fn va(fmt: &[u8], args: &[VaArg]) -> Vec<u8> {
-    let _ = (fmt, args);
-    todo!("port va")
+    let fmt = cstr(fmt);
+    let mut out: Vec<u8> = Vec::new();
+    let mut ai = 0usize;
+    let next_int = |ai: &mut usize| -> i32 {
+        let v = match args.get(*ai) {
+            Some(VaArg::Int(i)) => *i,
+            Some(VaArg::Char(c)) => *c as i8 as i32,
+            _ => 0,
+        };
+        *ai += 1;
+        v
+    };
+    let mut i = 0;
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            out.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let mut sp = Spec { minus: false, plus: false, space: false, alt: false, zero: false, width: 0, prec: None };
+        while i < fmt.len() {
+            match fmt[i] {
+                b'-' => sp.minus = true,
+                b'+' => sp.plus = true,
+                b' ' => sp.space = true,
+                b'#' => sp.alt = true,
+                b'0' => sp.zero = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        if at(fmt, i as isize) == b'*' {
+            let w = next_int(&mut ai);
+            if w < 0 {
+                sp.minus = true;
+            }
+            sp.width = w.unsigned_abs() as usize;
+            i += 1;
+        } else {
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                sp.width = sp.width.saturating_mul(10).saturating_add((fmt[i] - b'0') as usize);
+                i += 1;
+            }
+        }
+        if at(fmt, i as isize) == b'.' {
+            i += 1;
+            if at(fmt, i as isize) == b'*' {
+                let p = next_int(&mut ai);
+                sp.prec = if p < 0 { None } else { Some(p as usize) };
+                i += 1;
+            } else {
+                let mut p = 0usize;
+                while i < fmt.len() && fmt[i].is_ascii_digit() {
+                    p = p.saturating_mul(10).saturating_add((fmt[i] - b'0') as usize);
+                    i += 1;
+                }
+                sp.prec = Some(p);
+            }
+        }
+        let mut short = 0; // 1 = h, 2 = hh
+        while i < fmt.len() && matches!(fmt[i], b'h' | b'l' | b'L' | b'q' | b'j' | b'z' | b't') {
+            if fmt[i] == b'h' {
+                short += 1;
+            }
+            i += 1;
+        }
+        let conv = at(fmt, i as isize);
+        if conv == 0 || !b"%diuoxXcsp".contains(&conv) {
+            // glibc prints an unknown or unfinished specification as is
+            let end = if conv == 0 { fmt.len() } else { i + 1 };
+            out.extend_from_slice(&fmt[start..end]);
+            i = end;
+            continue;
+        }
+        i += 1;
+        match conv {
+            b'%' => out.push(b'%'),
+            b'c' => {
+                let c = next_int(&mut ai) as u8;
+                pad(&mut out, &sp, b"", &[c], false);
+            }
+            b's' => {
+                let s: Vec<u8> = match args.get(ai) {
+                    Some(VaArg::Str(s)) => cstr(s).to_vec(),
+                    _ => b"(null)".to_vec(),
+                };
+                ai += 1;
+                let n = sp.prec.map_or(s.len(), |p| p.min(s.len()));
+                pad(&mut out, &sp, b"", &s[..n], false);
+            }
+            b'd' | b'i' => {
+                let mut v = next_int(&mut ai) as i64;
+                if short == 1 {
+                    v = v as i16 as i64;
+                } else if short >= 2 {
+                    v = v as i8 as i64;
+                }
+                let sign: &[u8] = if v < 0 {
+                    b"-"
+                } else if sp.plus {
+                    b"+"
+                } else if sp.space {
+                    b" "
+                } else {
+                    b""
+                };
+                let mut d = digits(v.unsigned_abs(), 10, false);
+                if let Some(p) = sp.prec {
+                    if d.len() < p {
+                        let mut z = vec![b'0'; p - d.len()];
+                        z.extend(d);
+                        d = z;
+                    }
+                }
+                pad(&mut out, &sp, sign, &d, sp.prec.is_none());
+            }
+            b'p' => {
+                // the harness passes the int sign-extended to a long
+                let v = next_int(&mut ai) as i64 as u64;
+                if v == 0 {
+                    pad(&mut out, &sp, b"", b"(nil)", false);
+                } else {
+                    let mut d = digits(v, 16, false);
+                    if let Some(p) = sp.prec {
+                        if d.len() < p {
+                            let mut z = vec![b'0'; p - d.len()];
+                            z.extend(d);
+                            d = z;
+                        }
+                    }
+                    pad(&mut out, &sp, b"0x", &d, sp.prec.is_none());
+                }
+            }
+            _ => {
+                let raw = next_int(&mut ai) as u32;
+                let v = match short {
+                    0 => raw as u64,
+                    1 => raw as u16 as u64,
+                    _ => raw as u8 as u64,
+                };
+                let (base, upper) = match conv {
+                    b'u' => (10, false),
+                    b'o' => (8, false),
+                    b'x' => (16, false),
+                    _ => (16, true),
+                };
+                let mut d = digits(v, base, upper);
+                if let Some(p) = sp.prec {
+                    if d.len() < p {
+                        let mut z = vec![b'0'; p - d.len()];
+                        z.extend(d);
+                        d = z;
+                    }
+                }
+                let mut prefix: &[u8] = b"";
+                if sp.alt {
+                    if base == 8 {
+                        if d.first() != Some(&b'0') {
+                            d.insert(0, b'0');
+                        }
+                    } else if base == 16 && v != 0 {
+                        prefix = if upper { b"0X" } else { b"0x" };
+                    }
+                }
+                pad(&mut out, &sp, prefix, &d, sp.prec.is_none());
+            }
+        }
+    }
+    out.truncate(1023);
+    if let Some(n) = out.iter().position(|&b| b == 0) {
+        out.truncate(n);
+    }
+    out
 }
 
 /// COM_SkipPath: index into `path` of the start of the last component
 /// (the original returns a pointer into the string).
 pub fn com_skip_path(path: &[u8]) -> usize {
-    let _ = path;
-    todo!("port COM_SkipPath")
+    let mut last = 0;
+    for (i, &c) in cstr(path).iter().enumerate() {
+        if c == b'/' {
+            last = i + 1;
+        }
+    }
+    last
 }
 
 /// COM_StripExtension: `input` with its extension removed, into `out`.
 pub fn com_strip_extension(input: &[u8], out: &mut Vec<u8>) {
-    let _ = (input, out);
-    todo!("port COM_StripExtension")
+    out.clear();
+    out.extend(cstr(input).iter().take_while(|&&c| c != b'.'));
 }
 
-/// COM_FileExtension: index into `path` of the extension's dot, or the
-/// end-of-string position when there is none (the original returns a
-/// pointer).
+/// COM_FileExtension: index into `path` of the extension, i.e. of the
+/// byte after the first dot, or of the end of the string when there is
+/// no dot (the original returns a pointer to a copy of the text after
+/// the dot, or ""). Like the original's 8-byte static, the text is cut
+/// to 7 bytes by the caller's view only if the harness does so; the
+/// index cannot express that.
 pub fn com_file_extension(path: &[u8]) -> usize {
-    let _ = path;
-    todo!("port COM_FileExtension")
+    let s = cstr(path);
+    match s.iter().position(|&c| c == b'.') {
+        Some(d) => d + 1,
+        None => s.len(),
+    }
 }
 
 /// COM_FileBase: "models/player/hub.md3" -> "hub", into `out`.
 pub fn com_file_base(input: &[u8], out: &mut Vec<u8>) {
-    let _ = (input, out);
-    todo!("port COM_FileBase")
+    let s_in = cstr(input);
+    out.clear();
+    let mut s = s_in.len() as isize - 1;
+    while s != 0 && at(s_in, s) != b'.' {
+        s -= 1;
+    }
+    let mut s2 = s;
+    while at(s_in, s2) != 0 && at(s_in, s2) != b'/' {
+        s2 -= 1;
+    }
+    if s - s2 < 2 {
+        out.extend_from_slice(b"?model?");
+    } else {
+        s -= 1;
+        let n = s - s2;
+        for k in 0..n {
+            let c = at(s_in, s2 + 1 + k);
+            if c == 0 {
+                break;
+            }
+            out.push(c);
+        }
+    }
 }
 
 /// COM_DefaultExtension: append `extension` to `path` when path has no
 /// dot in its last component; `path` is modified in place.
 pub fn com_default_extension(path: &mut Vec<u8>, extension: &[u8]) {
-    let _ = (path, extension);
-    todo!("port COM_DefaultExtension")
+    let n = cstr(path).len();
+    path.truncate(n);
+    let mut src = n as isize - 1;
+    while at(path, src) != b'/' && src != 0 {
+        if at(path, src) == b'.' {
+            return; // it has an extension
+        }
+        src -= 1;
+    }
+    path.extend_from_slice(cstr(extension));
 }
