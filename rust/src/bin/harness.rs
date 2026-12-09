@@ -11,6 +11,7 @@
 use std::io::{Read, Write};
 
 use quake_rust::common::{byteorder, msg, parse, strings};
+use quake_rust::engine::sound;
 
 const MAX_MSGLEN: usize = 8000;
 
@@ -82,6 +83,19 @@ fn main() {
         let mut toks = line.split(' ').filter(|t| !t.is_empty());
         let group = toks.next().unwrap_or("");
         let op = toks.next().unwrap_or("");
+        if group == "sound" {
+            // A sound case is one line holding a whole script of operations
+            // separated by ";"; sound.rs owns the tokenizer, the per-case
+            // state reset and the dump. The generic hex-argument parsing
+            // below does not apply to it (its args are decimal ints, float
+            // bit patterns and hex names), so dispatch before it runs.
+            let status = sound::run_case(&line[5..], &mut h.out);
+            if status != 0 {
+                h.out.extend_from_slice(format!("status {}", status).as_bytes());
+            }
+            h.out.push(b'\n');
+            continue;
+        }
         let args: Vec<Vec<u8>> = toks.map(|t| unhex(t.as_bytes())).collect();
         if group.is_empty() || op.is_empty() {
             continue;
