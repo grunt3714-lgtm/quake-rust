@@ -247,7 +247,9 @@ fn main() {
                         break;
                     }
                     phex(&mut h.out, &token);
-                    h.out.push(0);
+                    // the C harness prints the token's NUL as the hex
+                    // digits '00' (phex(com_token, strlen+1)); mirror that
+                    h.out.extend_from_slice(b"00");
                     h.out.push(b'|');
                 }
                 h.out.push(b'~');
@@ -306,7 +308,8 @@ fn main() {
                 }
                 let res = parse::va(fmt, &convs);
                 phex(&mut h.out, &res);
-                h.out.push(0);
+                // phex(res, strlen(res)+1) on the C side: the NUL is '00'
+                h.out.extend_from_slice(b"00");
             }
             ("parse", "skippath") => {
                 let i = parse::com_skip_path(&args[0]);
@@ -316,7 +319,7 @@ fn main() {
                 let mut out = Vec::new();
                 parse::com_strip_extension(&args[0], &mut out);
                 phex(&mut h.out, &out);
-                h.out.push(0);
+                h.out.extend_from_slice(b"00");
             }
             ("parse", "fileext") => {
                 let i = parse::com_file_extension(&args[0]);
@@ -326,14 +329,14 @@ fn main() {
                 let mut out = Vec::new();
                 parse::com_file_base(&args[0], &mut out);
                 phex(&mut h.out, &out);
-                h.out.push(0);
+                h.out.extend_from_slice(b"00");
             }
             ("parse", "defext") => {
                 let mut path = args[0].clone();
                 path.pop(); // trailing NUL, as the C harness strips it
                 parse::com_default_extension(&mut path, &args[1]);
                 phex(&mut h.out, &path);
-                h.out.push(0);
+                h.out.extend_from_slice(b"00");
             }
             _ => panic!("unknown case {} {}", group, op),
         }
