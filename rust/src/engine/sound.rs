@@ -63,6 +63,9 @@ struct SfxCache {
     loopstart: i32,
     speed: i32,
     width: i32,
+    /// mirrors `sfxcache_t.stereo` (set from the sample's channel count); only
+    /// read by `S_SoundList`, which is not part of the harness surface.
+    #[allow(dead_code)]
     stereo: i32,
     data: Vec<u8>,
 }
@@ -122,17 +125,6 @@ struct WavInfo {
 struct VFile {
     path: String,
     data: Vec<u8>,
-    pos: usize,
-}
-
-/// The RIFF chunk-walker cursor (`snd_mem.c`'s globals).
-#[derive(Default)]
-struct WavReader {
-    data_p: Option<usize>,
-    iff_end: usize,
-    last_chunk: usize,
-    iff_data: usize,
-    iff_chunk_len: i32,
 }
 
 /// Everything the sound system owns, rebuilt per case by [`run_case`].
@@ -147,6 +139,9 @@ struct State {
     sound_started: bool,
     snd_blocked: i32,
     snd_ambient: bool,
+    /// `cl.worldmodel` -- always null in the harness, so ambient sound is a
+    /// no-op (kept so `S_UpdateAmbientSounds` mirrors the C guard).
+    worldmodel: bool,
     listener_origin: [f32; 3],
     listener_forward: [f32; 3],
     listener_right: [f32; 3],
@@ -159,10 +154,8 @@ struct State {
     cvars: Vec<Cvar>,
     hunk_used: usize,
     vfiles: Vec<VFile>,
-    open_file: Option<usize>,
     search_dirs: Vec<String>,
     com_filesize: i32,
-    wav: WavReader,
     paintbuffer: Vec<SamplePair>,
     scaletable: Vec<[i32; 256]>,
     clip_dist: f32,
@@ -190,6 +183,7 @@ impl State {
             sound_started: false,
             snd_blocked: 0,
             snd_ambient: true,
+            worldmodel: false,
             listener_origin: [0.0; 3],
             listener_forward: [0.0; 3],
             listener_right: [0.0; 3],
@@ -202,10 +196,8 @@ impl State {
             cvars: Vec::new(),
             hunk_used: 0,
             vfiles: Vec::new(),
-            open_file: None,
             search_dirs: Vec::new(),
             com_filesize: 0,
-            wav: WavReader::default(),
             paintbuffer: vec![SamplePair::default(); PAINTBUFFER_SIZE],
             scaletable: vec![[0i32; 256]; 32],
             clip_dist: 1000.0,
@@ -374,15 +366,13 @@ impl State {
                     }
                 }
                 b"set" => {
-                    let name = tok.tok_name()?;
+                    // the cvar name is a plain token ("volume"), not hex
+                    let name = tok.next_tok()?;
                     let f = tok.tok_float()?;
-                    let name = String::from_utf8_lossy(&name).into_owned();
-                    match self.cvar_mut(&name) {
-                        Some(_) => {}
-                        None => {
-                            eprintln!("sound harness: unknown cvar {}", name);
-                            return Err(CaseErr::BadCase);
-                        }
+                    let name = String::from_utf8_lossy(name).into_owned();
+                    if self.cvar_mut(&name).is_none() {
+                        eprintln!("sound harness: unknown cvar {}", name);
+                        return Err(CaseErr::BadCase);
                     }
                     if let Some(c) = self.cvar_mut(&name) {
                         c.value = f;
@@ -544,11 +534,7 @@ impl State {
         if self.vfiles.len() == VF_MAX {
             return Err(self.sys_err("Sound_VirtualAdd: too many files".to_string()));
         }
-        self.vfiles.push(VFile {
-            path: path.to_string(),
-            data,
-            pos: 0,
-        });
+        self.vfiles.push(VFile { path: path.to_string(), data });
         Ok(())
     }
 
@@ -584,34 +570,372 @@ impl State {
         Ok(i)
     }
 
-    fn s_load_sound(&mut self, _idx: usize) -> Result<(), CaseErr> {
-        todo!("S_LoadSound (WAV loader) -- next cycle")
+    /// `S_LoadSound`: load + resample the WAV for `idx` into its cache. On
+    /// any failure (missing file, stereo, alloc) the cache stays `None`,
+    /// matching the C returning NULL. The result is read back by callers via
+    /// `known_sfx[idx].cache`.
+    fn s_load_sound(&mut self, idx: usize) -> Result<(), CaseErr> {
+        if self.known_sfx[idx].cache.is_some() {
+            return Ok(()); // still in memory
+        }
+        let name = self.known_sfx[idx].name.clone();
+        let mut path = b"sound/".to_vec();
+        path.extend_from_slice(&name);
+
+        // data = COM_LoadStackFile(namebuffer, stackbuf, sizeof(stackbuf));
+        let (data, filesize) = match self.com_load_stack_file(&path) {
+            Some(x) => x,
+            None => {
+                eprintln!("Couldn't load {}", String::from_utf8_lossy(&path));
+                return Ok(());
+            }
+        };
+
+        // info = GetWavinfo (s->name, data, com_filesize);
+        let info = self.get_wavinfo(&name, &data, filesize)?;
+        if info.channels != 1 {
+            eprintln!("{} is a stereo sample", String::from_utf8_lossy(&name));
+            return Ok(());
+        }
+
+        let stepscale = info.rate as f32 / self.sn.speed as f32;
+        let mut len = (info.samples as f32 / stepscale) as i32;
+        len = len.wrapping_mul(info.width).wrapping_mul(info.channels);
+
+        // sc = Cache_Alloc (&s->cache, len + sizeof(sfxcache_t), s->name);
+        let mut cache = SfxCache {
+            length: info.samples,
+            loopstart: info.loopstart,
+            speed: info.rate,
+            width: info.width,
+            stereo: info.channels,
+            data: vec![0u8; len.max(0) as usize],
+        };
+
+        // ResampleSfx (s, sc->speed, sc->width, data + info.dataofs);
+        let ofs = info.dataofs as usize;
+        let src = if ofs <= data.len() { &data[ofs..] } else { &[][..] };
+        resample_sfx(
+            &mut cache,
+            info.rate,
+            info.width,
+            self.cvar_val("loadas8bit") != 0.0,
+            self.sn.speed,
+            src,
+        );
+
+        self.known_sfx[idx].cache = Some(cache);
+        Ok(())
+    }
+
+    /// `COM_LoadStackFile` subset: find `path` in the search dirs (virtual
+    /// files only) and return its bytes + size. Sets `com_filesize`.
+    fn com_load_stack_file(&mut self, path: &[u8]) -> Option<(Vec<u8>, i32)> {
+        let path_str = String::from_utf8_lossy(path);
+        for dir in &self.search_dirs.clone() {
+            let netpath = format!("{}/{}", dir, path_str);
+            if let Some(idx) = self.vf_find(&netpath) {
+                let data = self.vfiles[idx].data.clone();
+                let len = data.len() as i32;
+                self.com_filesize = len;
+                return Some((data, len));
+            }
+        }
+        None
+    }
+
+    /// `vf_find`: locate a virtual file by its absolute path ("/virtual/...").
+    fn vf_find(&self, path: &str) -> Option<usize> {
+        if !path.starts_with(VF_PREFIX) {
+            return None;
+        }
+        let rel = &path[VF_PREFIX.len()..];
+        self.vfiles.iter().position(|f| f.path == rel)
+    }
+
+    /// `GetWavinfo`: parse a RIFF/WAVE header. A bad loop length is a
+    /// `Sys_Error` (status 3), as in the C.
+    fn get_wavinfo(
+        &mut self,
+        name: &[u8],
+        wav: &[u8],
+        wavlength: i32,
+    ) -> Result<WavInfo, CaseErr> {
+        let mut info = WavInfo::default();
+        if wav.is_empty() || wavlength <= 0 {
+            return Ok(info);
+        }
+        let mut w = WavWalker {
+            buf: wav,
+            data_p: None,
+            iff_end: wav.len(),
+            last_chunk: 0,
+            iff_data: 0,
+            iff_chunk_len: 0,
+        };
+        w.find_chunk(b"RIFF");
+        let ok = match w.data_p {
+            Some(dp) => dp + 12 <= wav.len() && &wav[dp + 8..dp + 12] == b"WAVE",
+            None => false,
+        };
+        if !ok {
+            eprintln!("Missing RIFF/WAVE chunks");
+            return Ok(info);
+        }
+        w.iff_data = w.data_p.unwrap() + 12;
+        w.find_chunk(b"fmt ");
+        if w.data_p.is_none() {
+            eprintln!("Missing fmt chunk");
+            return Ok(info);
+        }
+        w.data_p = Some(w.data_p.unwrap() + 8);
+        let format = w.get_little_short();
+        if format != 1 {
+            eprintln!("Microsoft PCM format only");
+            return Ok(info);
+        }
+        info.channels = w.get_little_short() as i32;
+        info.rate = w.get_little_long();
+        w.data_p = Some(w.data_p.unwrap() + 6);
+        info.width = w.get_little_short() as i32 / 8;
+        w.find_chunk(b"cue ");
+        if w.data_p.is_some() {
+            w.data_p = Some(w.data_p.unwrap() + 32);
+            info.loopstart = w.get_little_long();
+            w.find_next_chunk(b"LIST");
+            if let Some(dp) = w.data_p {
+                if dp + 32 <= wav.len() && &wav[dp + 28..dp + 32] == b"mark" {
+                    w.data_p = Some(dp + 24);
+                    let i = w.get_little_long();
+                    info.samples = info.loopstart + i;
+                }
+            }
+        } else {
+            info.loopstart = -1;
+        }
+        w.find_chunk(b"data");
+        if w.data_p.is_none() {
+            eprintln!("Missing data chunk");
+            return Ok(info);
+        }
+        w.data_p = Some(w.data_p.unwrap() + 4);
+        let samples = w.get_little_long() / info.width;
+        if info.samples != 0 {
+            if samples < info.samples {
+                return Err(self.sys_err(format!(
+                    "Sound {} has a bad loop length",
+                    String::from_utf8_lossy(name)
+                )));
+            }
+        } else {
+            info.samples = samples;
+        }
+        info.dataofs = w.data_p.unwrap() as i32;
+        Ok(info)
+    }
+
+    /// `SND_PickChannel`: the channel index to play on, or None. Mirrors the
+    /// C's [NUM_AMBIENTS, NUM_AMBIENTS+MAX_DYNAMIC_CHANNELS) scan and its
+    /// override rules exactly.
+    fn snd_pick_channel(&mut self, entnum: i32, entchannel: i32) -> Option<usize> {
+        let mut first_to_die: i32 = -1;
+        let mut life_left: i32 = 0x7fffffff;
+        let end = (NUM_AMBIENTS + MAX_DYNAMIC_CHANNELS) as i32;
+        let mut ch_idx = NUM_AMBIENTS as i32;
+        while ch_idx < end {
+            let ci = ch_idx as usize;
+            if entchannel != 0
+                && self.channels[ci].entnum == entnum
+                && (self.channels[ci].entchannel == entchannel || entchannel == -1)
+            {
+                first_to_die = ch_idx;
+                break;
+            }
+            if self.channels[ci].entnum == self.viewentity
+                && entnum != self.viewentity
+                && self.channels[ci].sfx.is_some()
+            {
+                ch_idx += 1;
+                continue;
+            }
+            let life = self.channels[ci].end - self.paintedtime;
+            if life < life_left {
+                life_left = life;
+                first_to_die = ch_idx;
+            }
+            ch_idx += 1;
+        }
+        if first_to_die == -1 {
+            return None;
+        }
+        if self.channels[first_to_die as usize].sfx.is_some() {
+            self.channels[first_to_die as usize].sfx = None;
+        }
+        Some(first_to_die as usize)
+    }
+
+    /// `SND_Spatialize`: set a channel's left/right volumes from its origin,
+    /// the listener and the device channel count.
+    fn snd_spatialize(&mut self, ci: usize) {
+        if self.channels[ci].entnum == self.viewentity {
+            let mv = self.channels[ci].master_vol;
+            self.channels[ci].leftvol = mv;
+            self.channels[ci].rightvol = mv;
+            return;
+        }
+        let mut source_vec = self.vector_subtract(&self.channels[ci].origin, &self.listener_origin);
+        let dist = self.vector_normalize(&mut source_vec) * self.channels[ci].dist_mult;
+        let dot = self.dot_product(&self.listener_right, &source_vec);
+        let (rscale, lscale) = if self.sn.channels == 1 {
+            (1.0, 1.0)
+        } else {
+            (1.0 + dot, 1.0 - dot)
+        };
+        let master_vol = self.channels[ci].master_vol as f32;
+        let mut rightvol = (master_vol * ((1.0 - dist) * rscale)) as i32;
+        if rightvol < 0 {
+            rightvol = 0;
+        }
+        let mut leftvol = (master_vol * ((1.0 - dist) * lscale)) as i32;
+        if leftvol < 0 {
+            leftvol = 0;
+        }
+        self.channels[ci].rightvol = rightvol;
+        self.channels[ci].leftvol = leftvol;
     }
 
     fn s_start_sound(
         &mut self,
-        _entnum: i32,
-        _entchannel: i32,
-        _sfx: Option<usize>,
-        _origin: [f32; 3],
-        _fvol: f32,
-        _attenuation: f32,
+        entnum: i32,
+        entchannel: i32,
+        sfx: Option<usize>,
+        origin: [f32; 3],
+        fvol: f32,
+        attenuation: f32,
     ) -> Result<(), CaseErr> {
-        todo!("S_StartSound -- next cycle")
+        if !self.sound_started {
+            return Ok(());
+        }
+        let sfx_idx = match sfx {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        if self.cvar_val("nosound") != 0.0 {
+            return Ok(());
+        }
+        let vol = fvol * 255.0;
+        let target = match self.snd_pick_channel(entnum, entchannel) {
+            Some(t) => t,
+            None => return Ok(()),
+        };
+        self.channels[target] = Channel::default();
+        self.channels[target].origin = origin;
+        self.channels[target].dist_mult = attenuation / self.clip_dist;
+        self.channels[target].master_vol = vol as i32;
+        self.channels[target].entnum = entnum;
+        self.channels[target].entchannel = entchannel;
+        self.snd_spatialize(target);
+        if self.channels[target].leftvol == 0 && self.channels[target].rightvol == 0 {
+            return Ok(());
+        }
+        self.s_load_sound(sfx_idx)?;
+        let sc_len = match self.known_sfx[sfx_idx].cache.as_ref() {
+            Some(c) => c.length,
+            None => {
+                self.channels[target].sfx = None;
+                return Ok(());
+            }
+        };
+        self.channels[target].sfx = Some(sfx_idx);
+        self.channels[target].pos = 0;
+        self.channels[target].end = self.paintedtime + sc_len;
+        // an identical sound started this frame (pos still 0): offset by a
+        // glibc-rand skip so the two do not just reinforce.
+        let end_idx = (NUM_AMBIENTS + MAX_DYNAMIC_CHANNELS) as i32;
+        let mut check_idx = NUM_AMBIENTS as i32;
+        while check_idx < end_idx {
+            let ci = check_idx as usize;
+            if ci == target {
+                check_idx += 1;
+                continue;
+            }
+            if self.channels[ci].sfx == Some(sfx_idx) && self.channels[ci].pos == 0 {
+                let speed_int = (0.1 * self.sn.speed as f32) as i32;
+                let mut skip = if speed_int != 0 {
+                    (unsafe { rand() }) % speed_int
+                } else {
+                    0
+                };
+                if skip >= self.channels[target].end {
+                    skip = self.channels[target].end - 1;
+                }
+                self.channels[target].pos += skip;
+                self.channels[target].end -= skip;
+                break;
+            }
+            check_idx += 1;
+        }
+        Ok(())
     }
 
     fn s_static_sound(
         &mut self,
-        _sfx: Option<usize>,
-        _origin: [f32; 3],
-        _vol: f32,
-        _attenuation: f32,
+        sfx: Option<usize>,
+        origin: [f32; 3],
+        vol: f32,
+        attenuation: f32,
     ) -> Result<(), CaseErr> {
-        todo!("S_StaticSound -- next cycle")
+        let sfx_idx = match sfx {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        if self.total_channels == MAX_CHANNELS as i32 {
+            eprintln!("total_channels == MAX_CHANNELS");
+            return Ok(());
+        }
+        let ss = self.total_channels as usize;
+        self.total_channels += 1;
+        self.s_load_sound(sfx_idx)?;
+        let (sc_len, sc_loopstart) = match self.known_sfx[sfx_idx].cache.as_ref() {
+            Some(c) => (c.length, c.loopstart),
+            None => return Ok(()),
+        };
+        if sc_loopstart == -1 {
+            eprintln!(
+                "Sound {} not looped",
+                String::from_utf8_lossy(&self.known_sfx[sfx_idx].name)
+            );
+            return Ok(());
+        }
+        self.channels[ss].sfx = Some(sfx_idx);
+        self.channels[ss].origin = origin;
+        self.channels[ss].master_vol = vol as i32;
+        self.channels[ss].dist_mult = (attenuation / 64.0) / self.clip_dist;
+        self.channels[ss].end = self.paintedtime + sc_len;
+        self.snd_spatialize(ss);
+        Ok(())
     }
 
-    fn s_local_sound(&mut self, _name: &[u8]) -> Result<(), CaseErr> {
-        todo!("S_LocalSound -- next cycle")
+    fn s_local_sound(&mut self, name: &[u8]) -> Result<(), CaseErr> {
+        if self.cvar_val("nosound") != 0.0 {
+            return Ok(());
+        }
+        if !self.sound_started {
+            return Ok(());
+        }
+        let sfx = self.s_precache_sound(name)?;
+        let sfx_idx = match sfx {
+            Some(i) => i,
+            None => {
+                eprintln!(
+                    "S_LocalSound: can't cache {}",
+                    String::from_utf8_lossy(name)
+                );
+                return Ok(());
+            }
+        };
+        self.s_start_sound(self.viewentity, -1, Some(sfx_idx), [0.0; 3], 1.0, 1.0)?;
+        Ok(())
     }
 
     fn s_stop_sound(&mut self, entnum: i32, entchannel: i32) {
@@ -655,18 +979,348 @@ impl State {
         }
     }
 
+    /// `S_UpdateAmbientSounds`: a no-op in the harness -- `cl.worldmodel` is
+    /// never set, so the C returns at its `!cl.worldmodel` guard before the
+    /// (Sys_Error-ing) leaf lookup.
+    fn s_update_ambient_sounds(&mut self) {
+        if !self.snd_ambient {
+            return;
+        }
+        if !self.worldmodel {
+            return;
+        }
+    }
+
     fn s_update(
         &mut self,
-        _origin: [f32; 3],
-        _forward: [f32; 3],
-        _right: [f32; 3],
-        _up: [f32; 3],
+        origin: [f32; 3],
+        forward: [f32; 3],
+        right: [f32; 3],
+        up: [f32; 3],
     ) -> Result<(), CaseErr> {
-        todo!("S_Update -- next cycle")
+        if !self.sound_started || self.snd_blocked > 0 {
+            return Ok(());
+        }
+        self.listener_origin = origin;
+        self.listener_forward = forward;
+        self.listener_right = right;
+        self.listener_up = up;
+        self.s_update_ambient_sounds();
+
+        let static_start = (MAX_DYNAMIC_CHANNELS + NUM_AMBIENTS) as usize;
+        let mut combine: Option<usize> = None;
+        let mut i = NUM_AMBIENTS;
+        while (i as i32) < self.total_channels {
+            if self.channels[i].sfx.is_none() {
+                i += 1;
+                continue;
+            }
+            self.snd_spatialize(i);
+            if self.channels[i].leftvol == 0 && self.channels[i].rightvol == 0 {
+                i += 1;
+                continue;
+            }
+            if i >= static_start {
+                // combine static sounds of the same sfx so e.g. five torches
+                // mix as one
+                if let Some(c) = combine {
+                    if self.channels[c].sfx == self.channels[i].sfx {
+                        self.channels[c].leftvol += self.channels[i].leftvol;
+                        self.channels[c].rightvol += self.channels[i].rightvol;
+                        self.channels[i].leftvol = 0;
+                        self.channels[i].rightvol = 0;
+                        i += 1;
+                        continue;
+                    }
+                }
+                let mut c = static_start;
+                let mut j = static_start as i32;
+                while j < i as i32 {
+                    if self.channels[c].sfx == self.channels[i].sfx {
+                        break;
+                    }
+                    c += 1;
+                    j += 1;
+                }
+                combine = Some(c);
+                if j == self.total_channels {
+                    combine = None;
+                    // fall through to the end of the loop body
+                } else {
+                    if c != i {
+                        self.channels[c].leftvol += self.channels[i].leftvol;
+                        self.channels[c].rightvol += self.channels[i].rightvol;
+                        self.channels[i].leftvol = 0;
+                        self.channels[i].rightvol = 0;
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        self.s_update_()?;
+        Ok(())
+    }
+
+    /// `GetSoundtime`: recompute `soundtime` from the DMA position, tracking
+    /// buffer wraps in the per-case `gs_buffers`/`gs_oldsamplepos`.
+    fn get_soundtime(&mut self) {
+        let fullsamples = self.sn.samples / self.sn.channels;
+        let samplepos = self.sn.samplepos; // SNDDMA_GetDMAPos
+        if samplepos < self.gs_oldsamplepos {
+            self.gs_buffers += 1; // buffer wrapped
+            if self.paintedtime > 0x40000000 {
+                self.gs_buffers = 0;
+                self.paintedtime = fullsamples;
+                let _ = self.s_stop_all_sounds(true);
+            }
+        }
+        self.gs_oldsamplepos = samplepos;
+        self.soundtime = self.gs_buffers * fullsamples + samplepos / self.sn.channels;
     }
 
     fn s_extra_update(&mut self) -> Result<(), CaseErr> {
-        todo!("S_ExtraUpdate/S_Update_ -- next cycle")
+        if self.cvar_val("snd_noextraupdate") != 0.0 {
+            return Ok(());
+        }
+        self.s_update_()?;
+        Ok(())
+    }
+
+    /// `S_Update_`: advance the DMA time and mix ahead of it.
+    fn s_update_(&mut self) -> Result<(), CaseErr> {
+        if !self.sound_started || self.snd_blocked > 0 {
+            return Ok(());
+        }
+        self.get_soundtime();
+        if self.paintedtime < self.soundtime {
+            self.paintedtime = self.soundtime;
+        }
+        let mut endtime =
+            (self.soundtime as f32 + self.cvar_val("_snd_mixahead") * self.sn.speed as f32) as u32;
+        let samps = self.sn.samples >> (self.sn.channels - 1);
+        if (endtime as i32) - self.soundtime > samps {
+            endtime = (self.soundtime + samps) as u32;
+        }
+        self.s_paint_channels(endtime as i32)?;
+        // SNDDMA_Submit() is a no-op in the stub.
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- mixer
+
+    /// Read the `int` at index `pi` of the paint buffer viewed as an int
+    /// array ([left0, right0, left1, right1, ...]).
+    fn paintbuffer_int(&self, pi: usize) -> i32 {
+        let pair = self.paintbuffer.get(pi / 2);
+        match pair {
+            Some(sp) => {
+                if pi % 2 == 0 {
+                    sp.left
+                } else {
+                    sp.right
+                }
+            }
+            None => 0,
+        }
+    }
+
+    /// Write a signed short (little-endian) at short-index `si` of the DMA
+    /// buffer, clamped to [-32768, 0x7fff] by the caller.
+    fn write_short(&mut self, si: usize, val: i32) {
+        let off = si * 2;
+        let b = (val as u16).to_le_bytes();
+        if off + 1 < self.sn.buffer.len() {
+            self.sn.buffer[off] = b[0];
+            self.sn.buffer[off + 1] = b[1];
+        }
+    }
+
+    fn s_paint_channels(&mut self, endtime: i32) -> Result<(), CaseErr> {
+        while self.paintedtime < endtime {
+            let mut end = endtime;
+            if endtime - self.paintedtime > PAINTBUFFER_SIZE as i32 {
+                end = self.paintedtime + PAINTBUFFER_SIZE as i32;
+            }
+            let clear_count = (end - self.paintedtime).max(0) as usize;
+            let n_clear = clear_count.min(self.paintbuffer.len());
+            for pb in self.paintbuffer[..n_clear].iter_mut() {
+                *pb = SamplePair::default();
+            }
+            let mut i = 0;
+            while (i as i32) < self.total_channels {
+                if self.channels[i].sfx.is_none()
+                    || (self.channels[i].leftvol == 0 && self.channels[i].rightvol == 0)
+                {
+                    i += 1;
+                    continue;
+                }
+                let sfx_idx = self.channels[i].sfx.unwrap();
+                self.s_load_sound(sfx_idx)?;
+                let (sc_length, sc_loopstart, sc_width) =
+                    match self.known_sfx[sfx_idx].cache.as_ref() {
+                        Some(c) => (c.length, c.loopstart, c.width),
+                        None => {
+                            i += 1;
+                            continue;
+                        }
+                    };
+                let mut ltime = self.paintedtime;
+                while ltime < end {
+                    let count = if self.channels[i].end < end {
+                        self.channels[i].end - ltime
+                    } else {
+                        end - ltime
+                    };
+                    if count > 0 {
+                        if sc_width == 1 {
+                            self.snd_paint_channel_from8(i, sfx_idx, count as usize);
+                        } else {
+                            self.snd_paint_channel_from16(i, sfx_idx, count as usize);
+                        }
+                        ltime += count;
+                    }
+                    if ltime >= self.channels[i].end {
+                        if sc_loopstart >= 0 {
+                            self.channels[i].pos = sc_loopstart;
+                            self.channels[i].end = ltime + sc_length - self.channels[i].pos;
+                        } else {
+                            self.channels[i].sfx = None;
+                            break;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            self.s_transfer_paint_buffer(end);
+            self.paintedtime = end;
+        }
+        Ok(())
+    }
+
+    fn snd_paint_channel_from8(&mut self, ci: usize, sfx_idx: usize, count: usize) {
+        if self.channels[ci].leftvol > 255 {
+            self.channels[ci].leftvol = 255;
+        }
+        if self.channels[ci].rightvol > 255 {
+            self.channels[ci].rightvol = 255;
+        }
+        let lrow = (self.channels[ci].leftvol >> 3) as usize;
+        let rrow = (self.channels[ci].rightvol >> 3) as usize;
+        let pos = self.channels[ci].pos as usize;
+        for i in 0..count {
+            let b = self
+                .known_sfx
+                .get(sfx_idx)
+                .and_then(|s| s.cache.as_ref())
+                .and_then(|c| c.data.get(pos + i))
+                .copied()
+                .unwrap_or(0);
+            let l = self.scaletable[lrow][b as usize];
+            let r = self.scaletable[rrow][b as usize];
+            self.paintbuffer[i].left += l;
+            self.paintbuffer[i].right += r;
+        }
+        self.channels[ci].pos += count as i32;
+    }
+
+    fn snd_paint_channel_from16(&mut self, ci: usize, sfx_idx: usize, count: usize) {
+        let leftvol = self.channels[ci].leftvol;
+        let rightvol = self.channels[ci].rightvol;
+        let pos = self.channels[ci].pos as usize;
+        for i in 0..count {
+            let p = (pos + i) * 2;
+            let s = self
+                .known_sfx
+                .get(sfx_idx)
+                .and_then(|s| s.cache.as_ref())
+                .map(|c| {
+                    if p + 1 < c.data.len() {
+                        u16::from_le_bytes([c.data[p], c.data[p + 1]]) as i16 as i32
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0);
+            let left = (s * leftvol) >> 8;
+            let right = (s * rightvol) >> 8;
+            self.paintbuffer[i].left += left;
+            self.paintbuffer[i].right += right;
+        }
+        self.channels[ci].pos += count as i32;
+    }
+
+    fn s_transfer_paint_buffer(&mut self, endtime: i32) {
+        if self.sn.samplebits == 16 && self.sn.channels == 2 {
+            self.s_transfer_stereo16(endtime);
+            return;
+        }
+        let mut count = (endtime - self.paintedtime) * self.sn.channels;
+        let out_mask = self.sn.samples - 1;
+        let mut out_idx = (self.paintedtime * self.sn.channels) & out_mask;
+        let step = 3 - self.sn.channels;
+        let snd_vol = (self.cvar_val("volume") * 256.0) as i32;
+        let mut p = 0i32;
+        let is16 = self.sn.samplebits == 16;
+        while count > 0 {
+            let pv = self.paintbuffer_int(p as usize);
+            let mut val = (pv * snd_vol) >> 8;
+            if val > 0x7fff {
+                val = 0x7fff;
+            } else if val < -32768 {
+                val = -32768;
+            }
+            if is16 {
+                self.write_short(out_idx as usize, val);
+            } else if (out_idx as usize) < self.sn.buffer.len() {
+                self.sn.buffer[out_idx as usize] = ((val >> 8) + 128) as u8;
+            }
+            out_idx = (out_idx + 1) & out_mask;
+            p += step;
+            count -= 1;
+        }
+    }
+
+    fn s_transfer_stereo16(&mut self, endtime: i32) {
+        let snd_vol = (self.cvar_val("volume") * 256.0) as i32;
+        let mut snd_p = 0i32;
+        let mut lpaintedtime = self.paintedtime;
+        let half = self.sn.samples >> 1;
+        if half <= 0 {
+            return;
+        }
+        while lpaintedtime < endtime {
+            let lpos = lpaintedtime & (half - 1);
+            let snd_out_base = (lpos << 1) as usize;
+            let mut snd_linear_count = half - lpos;
+            if lpaintedtime + snd_linear_count > endtime {
+                snd_linear_count = endtime - lpaintedtime;
+            }
+            snd_linear_count <<= 1;
+            let mut i = 0i32;
+            while i < snd_linear_count {
+                let pv = self.paintbuffer_int((snd_p + i) as usize);
+                let mut val = (pv * snd_vol) >> 8;
+                if val > 0x7fff {
+                    val = 0x7fff;
+                } else if val < -32768 {
+                    val = -32768;
+                }
+                self.write_short(snd_out_base + i as usize, val);
+                let pv1 = self.paintbuffer_int((snd_p + i + 1) as usize);
+                let mut val1 = (pv1 * snd_vol) >> 8;
+                if val1 > 0x7fff {
+                    val1 = 0x7fff;
+                } else if val1 < -32768 {
+                    val1 = -32768;
+                }
+                self.write_short(snd_out_base + (i as usize) + 1, val1);
+                i += 2;
+            }
+            snd_p += snd_linear_count;
+            lpaintedtime += snd_linear_count >> 1;
+        }
     }
 }
 
@@ -813,4 +1467,129 @@ fn tok_hex_decode(t: &[u8]) -> Result<Vec<u8>, CaseErr> {
         i += 2;
     }
     Ok(out)
+}
+
+/// The RIFF chunk walker (`snd_mem.c`'s `data_p`/`iff_*`/`last_chunk`
+/// globals), local to one `GetWavinfo` call -- they are re-initialised there
+/// and never carry meaning between calls.
+struct WavWalker<'a> {
+    buf: &'a [u8],
+    data_p: Option<usize>,
+    iff_end: usize,
+    last_chunk: usize,
+    iff_data: usize,
+    iff_chunk_len: i32,
+}
+
+impl<'a> WavWalker<'a> {
+    fn byte(&self, p: usize) -> u8 {
+        *self.buf.get(p).unwrap_or(&0)
+    }
+
+    /// `GetLittleShort`: two bytes, little-endian, as a signed short.
+    fn get_little_short(&mut self) -> i16 {
+        let p = self.data_p.unwrap_or(0);
+        let v = u16::from_le_bytes([self.byte(p), self.byte(p + 1)]);
+        self.data_p = Some(p + 2);
+        v as i16
+    }
+
+    /// `GetLittleLong`: four bytes, little-endian, as a signed int.
+    fn get_little_long(&mut self) -> i32 {
+        let p = self.data_p.unwrap_or(0);
+        let v = u32::from_le_bytes([
+            self.byte(p),
+            self.byte(p + 1),
+            self.byte(p + 2),
+            self.byte(p + 3),
+        ]);
+        self.data_p = Some(p + 4);
+        v as i32
+    }
+
+    /// `FindNextChunk`: advance to the next chunk whose 4-byte name is
+    /// `name`; on success `data_p` points at the chunk name, else `None`.
+    fn find_next_chunk(&mut self, name: &[u8; 4]) {
+        loop {
+            let lp = self.last_chunk;
+            if lp >= self.iff_end {
+                self.data_p = None;
+                return;
+            }
+            self.data_p = Some(lp + 4);
+            self.iff_chunk_len = self.get_little_long();
+            if self.iff_chunk_len < 0 {
+                self.data_p = None;
+                return;
+            }
+            self.data_p = Some(lp);
+            let padded = ((self.iff_chunk_len + 1) & !1) as usize;
+            self.last_chunk = lp + 8 + padded;
+            if lp + 4 <= self.buf.len() && &self.buf[lp..lp + 4] == name {
+                return;
+            }
+        }
+    }
+
+    /// `FindChunk`: restart the walk at `iff_data`.
+    fn find_chunk(&mut self, name: &[u8; 4]) {
+        self.last_chunk = self.iff_data;
+        self.find_next_chunk(name);
+    }
+}
+
+/// `ResampleSfx`: resample/decimate the cached sound from `inrate`/`inwidth`
+/// to the device rate, in the reference's exact f32 arithmetic. `cache` is
+/// the sfx's cache (modified in place); `src` is the raw WAV sample data.
+fn resample_sfx(
+    cache: &mut SfxCache,
+    inrate: i32,
+    inwidth: i32,
+    loadas8bit: bool,
+    shm_speed: i32,
+    src: &[u8],
+) {
+    let stepscale = inrate as f32 / shm_speed as f32;
+    let outcount = (cache.length as f32 / stepscale) as i32;
+    cache.length = outcount;
+    if cache.loopstart != -1 {
+        cache.loopstart = (cache.loopstart as f32 / stepscale) as i32;
+    }
+    cache.speed = shm_speed;
+    cache.width = if loadas8bit { 1 } else { inwidth };
+
+    let byte = |i: usize| -> u8 {*src.get(i).unwrap_or(&0)};
+
+    if stepscale == 1.0 && inwidth == 1 && cache.width == 1 {
+        // fast special case: 8-bit -> 8-bit, no resampling
+        for i in 0..outcount.max(0) as usize {
+            cache.data[i] = ((byte(i) as i32) - 128) as i8 as u8;
+        }
+    } else {
+        // general case: fixed-point fractional read position
+        let mut samplefrac: i32 = 0;
+        let fracstep = (stepscale * 256.0) as i32;
+        for i in 0..outcount.max(0) as usize {
+            let srcsample = samplefrac >> 8;
+            samplefrac = samplefrac.wrapping_add(fracstep);
+            let sample: i32 = if inwidth == 2 {
+                let p = (srcsample as usize).saturating_mul(2);
+                u16::from_le_bytes([byte(p), byte(p + 1)]) as i16 as i32
+            } else {
+                ((byte(srcsample as usize) as i32) - 128) << 8
+            };
+            if cache.width == 2 {
+                let p = i * 2;
+                let b = (sample as u16).to_le_bytes();
+                if p < cache.data.len() {
+                    cache.data[p] = b[0];
+                }
+                if p + 1 < cache.data.len() {
+                    cache.data[p + 1] = b[1];
+                }
+            } else if i < cache.data.len() {
+                cache.data[i] = (sample >> 8) as i8 as u8;
+            }
+        }
+    }
 }
