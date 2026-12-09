@@ -254,6 +254,44 @@ def gen_path(r: random.Random) -> bytes:
     return p + b"\x00"
 
 
+# ---------------------------------------------------------------- filesystem
+
+def fs_name(r: random.Random, names: list) -> bytes:
+    """A file name for COM_FindFile / COM_LoadFile: one of the names in id's
+    pak0.pak, a near miss of one (case, prefix, truncation), or random text
+    (a miss, which the original answers with -1 / NULL)."""
+    if names and r.random() < 0.6:
+        base = r.choice(names)
+        k = r.choice([0, 0, 0, 1, 2, 3, 4, 5, 6])
+        if k == 0:
+            return base
+        if k == 1:
+            return base.swapcase()
+        if k == 2:
+            return b"id1/" + base
+        if k == 3:
+            return b"/" + base
+        if k == 4:
+            return base[:-1]
+        if k == 5:
+            return base + b"x"
+        return base[: r.randrange(len(base) + 1)] + rnd_text(r, 0, 4)
+    return rnd_text(r, 0, 40)
+
+
+def gen_filesystem(r: random.Random, n: int, names: list):
+    # diff.py puts the pak's directory in place first (initdir) and checks
+    # every name of the pak itself; these cases add misses and near misses
+    lines = []
+    for _ in range(n):
+        name = fs_name(r, names)
+        if r.random() < 0.5:
+            lines.append(f"filesystem findfile {tok(name)}")
+        else:
+            lines.append(f"filesystem loadfile {tok(name)} {tok(bytes([r.randrange(5)]))}")
+    return lines
+
+
 GENERATORS = {
     "strings": gen_strings,
     "byteorder": gen_byteorder,
@@ -262,8 +300,11 @@ GENERATORS = {
 }
 
 
-def generate(domain: str, group: str, seed: int, n: int) -> list:
-    return GENERATORS[group](random.Random(seed), n)
+def generate(domain: str, group: str, seed: int, n: int, pak_names=()) -> list:
+    r = random.Random(seed)
+    if group == "filesystem":
+        return gen_filesystem(r, n, list(pak_names))
+    return GENERATORS[group](r, n)
 
 
 if __name__ == "__main__":
