@@ -216,13 +216,16 @@ fn main() {
                         "rstring" => {
                             let s = msg::msg_read_string(&h.sb, &mut h.rs);
                             phex(&mut h.out, &s);
-                            h.out.push(0);
+                            phex(&mut h.out, &[0]);
                         }
                         "rcoord" => out_f(&mut h.out, msg::msg_read_coord(&h.sb, &mut h.rs)),
                         "rangle" => out_f(&mut h.out, msg::msg_read_angle(&h.sb, &mut h.rs)),
                         _ => panic!("unknown msg op {}", o),
                     }
-                    i += 1;
+                    // write ops carry one argument, read ops none
+                    if o.starts_with('w') {
+                        i += 1;
+                    }
                 }
                 out_i(&mut h.out, h.rs.readcount as i32);
                 h.out.push(if h.rs.badread { b'1' } else { b'0' });

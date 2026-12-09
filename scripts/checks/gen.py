@@ -174,6 +174,10 @@ def gen_msg(r: random.Random, n: int):
         for _ in range(reads):
             script.append(r.choice(["rchar", "rbyte", "rshort", "rlong",
                                     "rfloat", "rstring", "rcoord", "rangle"]))
+        # the harnesses hex-decode every token after group and op, the
+        # sub-op names included
+        script = [t.encode().hex() if t[0] in "wr" and t.isalpha() else t
+                  for t in script]
         lines.append("msg run " + " ".join(script))
     return lines
 
