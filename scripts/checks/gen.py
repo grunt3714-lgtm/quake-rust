@@ -292,6 +292,34 @@ def gen_filesystem(r: random.Random, n: int, names: list):
     return lines
 
 
+# ------------------------------------------------------------------ models
+
+# loads above this size are not generated (the full set is checked once, in
+# order, by diff.py; a generated load repeats a file, so it stays small)
+MODELS_SMALL = 20000
+
+
+def gen_models(r: random.Random, n: int, names: list, small: list, lumps: list):
+    """models cases: loads of pak models (small ones, repeated), near misses
+    of model names (not in the search path: NULL), and lookups of gfx.wad's
+    lumps (hits, by name as stored and in other case). Misses are never
+    generated for the WAD: W_GetLumpinfo stops the run on a missing lump."""
+    lines = []
+    for _ in range(n):
+        k = r.random()
+        if k < 0.4 and small:
+            lines.append(f"models load {r.choice(small).hex()}")
+        elif k < 0.7:
+            base = r.choice(names)
+            miss = r.choice([base.swapcase(), base[:-1], base + b"x", b"maps/" + base])
+            lines.append(f"models load {miss.hex()}")
+        else:
+            lump = r.choice(lumps)
+            name = lump if r.random() < 0.5 else lump.upper()
+            lines.append(f"models lookup {b'gfx.wad'.hex()} {name.hex()}")
+    return lines
+
+
 GENERATORS = {
     "strings": gen_strings,
     "byteorder": gen_byteorder,

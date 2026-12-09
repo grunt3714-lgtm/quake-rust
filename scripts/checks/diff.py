@@ -13,6 +13,10 @@ Prints TAP.
   diff.py filesystem --reference-as-port
                                 the original run against itself: must pass
 
+The models group (engine:models) checks the loaders of ref/model.c and ref/wad.c
+on every BSP map, alias model and sprite of the shareware pak0.pak, and on
+gfx.wad, plus generated loads, near misses and lookups.
+
 The filesystem group needs id's shareware data: the board fetches it (see
 the `data:` pin in swarm.yaml) and sets SWARM_DATA to where it was unpacked.
 diff.py finds ID1/PAK0.PAK under it and checks its sha256, so a different
@@ -25,6 +29,7 @@ are cheap.
 import argparse
 import hashlib
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -33,10 +38,20 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "scripts", "checks"))
 import gen  # noqa: E402
 
-GROUPS = ["strings", "byteorder", "msg", "parse", "filesystem"]
+GROUPS = ["strings", "byteorder", "msg", "parse", "filesystem", "models"]
 DOMAIN_FILES = ["ref/common.c", "ref/crc.c"]
 HARNESS_FILES = ["ref/harness/common_harness.c", "ref/harness/stubs.c"]
 CC_FLAGS = ["-O2", "-w", "-ffp-contract=off", "-I", "ref", "-I", "ref/harness"]
+
+# the models group links the model and WAD loaders with their own platform
+# (models_stubs.c has a real hunk; see its header)
+MODELS_FILES = ["ref/common.c", "ref/crc.c", "ref/wad.c", "ref/model.c",
+                "ref/mathlib.c", "ref/r_sky.c"]
+MODELS_HARNESS = ["ref/harness/models_harness.c", "ref/harness/models_stubs.c"]
+
+# where each group's port lives; a group with no file there is not ported
+PORT_FILES = {g: f"rust/src/common/{g}.rs" for g in GROUPS}
+PORT_FILES["models"] = "rust/src/engine/models.rs"
 
 # id Software's shareware pak0.pak (from quake106 shareware, ID1/PAK0.PAK)
 PAK0_SHA256 = "35a9c55e5e5a284a159ad2a62e0e8def23d829561fe2f54eb402dbc0a9a946af"
@@ -68,7 +83,7 @@ def build_port(build_dir: str) -> str:
 
 def ported(group: str) -> bool:
     # a group with no port file at all is not ported either
-    path = os.path.join(ROOT, "rust", "src", "common", group + ".rs")
+    path = os.path.join(ROOT, PORT_FILES[group])
     if not os.path.exists(path):
         return False
     with open(path) as f:
@@ -156,34 +171,116 @@ def fs_cases(seed: int, n: int):
 
 # ------------------------------------------------------------ checks
 
+def build_models_ref(build_dir: str) -> str:
+    h = hashlib.sha256()
+    for f in MODELS_FILES + MODELS_HARNESS:
+        with open(os.path.join(ROOT, f), "rb") as fh:
+            h.update(fh.read())
+    h.update(" ".join(CC_FLAGS).encode())
+    tag = "models_ref_" + h.hexdigest()[:16]
+    path = os.path.join(build_dir, tag)
+    if not os.path.exists(path):
+        cmd = ["gcc", *CC_FLAGS] + MODELS_FILES + MODELS_HARNESS + ["-lm", "-o", path]
+        subprocess.run(cmd, cwd=ROOT, check=True)
+    return path
+
+
+def pak_entries(pak: str) -> list:
+    """(name, offset, size) of every file in the pak, in directory order."""
+    with open(pak, "rb") as f:
+        magic, dirofs, dirlen = struct.unpack("<4sii", f.read(12))
+        if magic != b"PACK":
+            raise SystemExit(f"{pak} is not a pak file")
+        f.seek(dirofs)
+        directory = f.read(dirlen)
+    out = []
+    for i in range(0, dirlen, 64):
+        e = directory[i:i + 64]
+        pos, size = struct.unpack("<ii", e[56:64])
+        out.append((e[:56].split(b"\0", 1)[0], pos, size))
+    return out
+
+
+def read_entry(pak: str, pos: int, size: int) -> bytes:
+    with open(pak, "rb") as f:
+        f.seek(pos)
+        return f.read(size)
+
+
+def wad_lump_names(wad: bytes) -> list:
+    """The lump names of a WAD2 file (lumpinfo_t: filepos, disksize, size,
+    type, compression, pad1, pad2, name[16])."""
+    if wad[:4] != b"WAD2":
+        raise SystemExit("gfx.wad is not a WAD2 file")
+    numlumps, infoofs = struct.unpack_from("<ii", wad, 4)
+    names = []
+    for i in range(numlumps):
+        raw = wad[infoofs + i * 32 + 16: infoofs + i * 32 + 32]
+        names.append(raw.split(b"\0", 1)[0].lower())
+    return names
+
+
+def models_cases(seed: int, n: int):
+    """models cases: the initdir line, then every BSP map, alias model and
+    sprite of the pak (in pak order, each once), the WAD, every lump of the
+    WAD, then n generated cases. Returns (cases, None) or (None, why)."""
+    pak = find_pak0()
+    if pak is None:
+        return None, (f"id's shareware pak0.pak (sha256 {PAK0_SHA256}) not found under "
+                      "$SWARM_DATA (the board fetches it; see the check's data pin)")
+    d = pak_dir(pak)
+    if len(d) >= 100:
+        return None, f"pak directory path too long for MAX_OSPATH: {d}"
+    entries = pak_entries(pak)
+    models = [name for name, _, _ in entries if name.endswith((b".bsp", b".mdl", b".spr"))]
+    sizes = {name: size for name, _, size in entries}
+    wad_pos, wad_size = next((pos, size) for name, pos, size in entries if name == b"gfx.wad")
+    wad = read_entry(pak, wad_pos, wad_size)
+    lumps = wad_lump_names(wad)
+    small = [m for m in models if sizes[m] <= gen.MODELS_SMALL]
+    lines = [f"models initdir {hexarg(d.encode())}"]
+    lines += [f"models load {hexarg(name)}" for name in models]
+    lines.append(f"models wad {hexarg(b'gfx.wad')}")
+    lines += [f"models lookup {hexarg(b'gfx.wad')} {hexarg(lump)}" for lump in lumps]
+    r = random.Random(seed)
+    lines += gen.gen_models(r, n, models, small, lumps)
+    return "\n".join(lines) + "\n", None
+
+
 def check_group(group: str, seed: int, n: int, show: int, require: bool, num: int,
                 ref_as_port: bool = False) -> bool:
     """Returns True when the group passes (or is a skip that counts)."""
+    label = f"engine:{group}" if group == "models" else f"common:{group}"
     if not ported(group) and not ref_as_port:
         if require:
-            print(f"not ok {num} - common:{group} # group not ported yet (todo! or no file in rust/src/common/{group}.rs)")
+            print(f"not ok {num} - {label} # group not ported yet (todo! or no file in {PORT_FILES[group]})")
             return False
-        print(f"ok {num} - common:{group} # SKIP not ported yet")
+        print(f"ok {num} - {label} # SKIP not ported yet")
         return True
 
     if group == "filesystem":
         cases, why = fs_cases(seed, n)
         if cases is None:
-            print(f"not ok {num} - common:{group} # {why}")
+            print(f"not ok {num} - {label} # {why}")
+            return False
+    elif group == "models":
+        cases, why = models_cases(seed, n)
+        if cases is None:
+            print(f"not ok {num} - {label} # {why}")
             return False
     else:
         cases = "\n".join(gen.generate("common", group, seed, n)) + "\n"
 
     build_dir = os.path.join(ROOT, "build")
     os.makedirs(build_dir, exist_ok=True)
-    ref = build_ref(build_dir)
+    ref = build_models_ref(build_dir) if group == "models" else build_ref(build_dir)
     port = ref if ref_as_port else build_port(build_dir)
     mode = " (reference as port)" if ref_as_port else ""
 
     want = run(ref, cases)
     got = run(port, cases)
     if want == got:
-        print(f"ok {num} - common:{group} # {n} cases, seed {seed}, byte-identical{mode}")
+        print(f"ok {num} - {label} # {n} cases, seed {seed}, byte-identical{mode}")
         return True
 
     # locate the first differing line for the report
@@ -191,13 +288,13 @@ def check_group(group: str, seed: int, n: int, show: int, require: bool, num: in
     cl = cases.split("\n")
     for i, (w, g) in enumerate(zip(wl, gl)):
         if w != g:
-            print(f"not ok {num} - common:{group} # case {i+1} differs{mode}")
+            print(f"not ok {num} - {label} # case {i+1} differs{mode}")
             print(f"# case: {cl[i][:200]}")
             print(f"#   ref: {w[:120].decode(errors='replace')}")
             print(f"#   port: {g[:120].decode(errors='replace')}")
             break
     else:
-        print(f"not ok {num} - common:{group} # output lengths differ ({len(want)} vs {len(got)}){mode}")
+        print(f"not ok {num} - {label} # output lengths differ ({len(want)} vs {len(got)}){mode}")
     if show:
         print(f"# --show {show}: {cl[show-1][:400]}")
     return False
